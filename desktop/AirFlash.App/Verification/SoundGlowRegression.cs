@@ -18,6 +18,7 @@ internal static class SoundGlowRegression
     {
         try
         {
+            await CheckPlayerThumbnailCancellation(checks);
             var jpeg = await CheckPlayerThumbnail(checks);
             foreach (var language in new[] { "en-US", "zh-CN", "zh-TW", "de-DE", "es-ES" })
             {
@@ -123,6 +124,38 @@ internal static class SoundGlowRegression
         }
         finally { L.Initialize(["en-US"]); ThemeService.SetForVerification(false); }
     }
+    private static async Task CheckPlayerThumbnailCancellation(List<string> checks)
+    {
+        using var stream = new PendingThumbnailStream();
+        using var cancellation = new CancellationTokenSource();
+        var read = Task.Run(() => PlayerArtworkReader.ReadContent(stream, 16, cancellation.Token));
+        try
+        {
+            await stream.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancellation.Cancel();
+            await read.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == cancellation.Token)
+        {
+            checks.Add("A pending player thumbnail read honors cancellation");
+            return;
+        }
+        finally { cancellation.Cancel(); }
+        throw new InvalidOperationException("A pending player thumbnail read completed without cancellation");
+    }
+
+    private sealed class PendingThumbnailStream : MemoryStream
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Entered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+    }
+
     private static async Task<byte[]> CheckPlayerThumbnail(List<string> checks)
     {
         const int width = 640, height = 320;
@@ -142,7 +175,7 @@ internal static class SoundGlowRegression
         }
         stream.Seek(0);
         var thumbnail = RandomAccessStreamReference.CreateFromStream(stream);
-        var jpeg = PlayerArtworkReader.Read(thumbnail, CancellationToken.None)
+        var jpeg = await Task.Run(() => PlayerArtworkReader.Read(thumbnail, CancellationToken.None))
             ?? throw new InvalidOperationException("Missing encoded thumbnail");
         using var output = new MemoryStream(jpeg);
         var decoded = new JpegBitmapDecoder(output, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];

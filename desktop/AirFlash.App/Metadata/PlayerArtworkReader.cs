@@ -20,8 +20,14 @@ internal static class PlayerArtworkReader
         var length = source.Size;
         if (length is 0 or > MaxSourceBytes) return null;
         using var stream = source.AsStreamForRead();
-        var data = new byte[(int)length];
-        stream.ReadExactly(data.AsSpan());
+        return ReadContent(stream, (int)length, cancellation);
+    }
+
+    internal static byte[]? ReadContent(Stream stream, int length, CancellationToken cancellation)
+    {
+        var data = new byte[length];
+        // Keep the caller on the MTA while allowing the pending stream read to be canceled.
+        stream.ReadExactlyAsync(data, cancellation).AsTask().GetAwaiter().GetResult();
         cancellation.ThrowIfCancellationRequested();
         return Encode(data);
     }
