@@ -246,9 +246,10 @@
                             <StackPanel Margin="0,4,0,4">
                               <TextBlock Text="{Binding Name}" Style="{StaticResource Hint}"/>
                               <Grid>
-                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="44"/></Grid.ColumnDefinitions>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="44"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                 <Slider Style="{StaticResource VolumeSlider}" Minimum="0" Maximum="100" IsEnabled="{Binding CanSetVolume}" Value="{Binding Volume, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" IsSnapToTickEnabled="True" TickFrequency="1" AutomationProperties.Name="{loc:Text 'Hardware volume'}"/>
                                 <TextBlock Grid.Column="1" Text="{Binding VolumeText}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                <Button Grid.Column="2" Style="{StaticResource VolumeMuteButton}" Content="{Binding MuteLabel}" Command="{Binding MuteCommand}" AutomationProperties.Name="{Binding MuteLabel}"/>
                               </Grid>
                             </StackPanel>
                           </DataTemplate>

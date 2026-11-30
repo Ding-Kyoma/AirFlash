@@ -71,10 +71,10 @@ public sealed class GroupMembership
     /// </summary>
     public bool TryAdd(Receiver receiver, out string? error)
     {
-        var incoming = AirPlayEvidence.Of(receiver);
-        if (_members.Any(member => AirPlayEvidence.Contradict(AirPlayEvidence.Of(member), incoming)))
+        var peers = _members.Append(receiver).SelectMany(member => member.Peers);
+        if (HasProvenConflict(peers))
         {
-            error = MixedGroupMessage.For(_members.Append(receiver));
+            error = MixedGroupMessage.For(peers);
             return false;
         }
         error = null;

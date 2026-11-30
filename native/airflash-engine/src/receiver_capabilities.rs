@@ -183,6 +183,7 @@ mod tests {
         });
         (
             Peer {
+                group_id: None,
                 receiver_id: model.into(),
                 host: address.ip(),
                 port: address.port(),
@@ -279,6 +280,7 @@ mod tests {
             assert_eq!(socket.read(&mut buffer).unwrap(), 0);
         });
         let peer = Peer {
+            group_id: None,
             receiver_id: "a".into(),
             host: address.ip(),
             port: address.port(),

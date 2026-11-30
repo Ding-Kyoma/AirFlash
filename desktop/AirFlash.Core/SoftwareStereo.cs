@@ -24,11 +24,10 @@ public static class SoftwareStereo
             // The saved group is never modified by resolution: it resolves to an
             // unusable group with no members, and the settings editor offers the
             // explicit split action.
-            var membership = new GroupMembership();
-            foreach (var member in members) membership.TryAdd(member, out _);
-            var homogeneous = !GroupMembership.HasProvenConflict(members);
-            var usable = homogeneous && members.Length >= 2 && members.All(m => m.Online && !m.IsGroup && m.StereoId.Length == 0) && members.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count() == members.Length && members.Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() == members.Length;
-            return new Receiver(g.Id, g.Name, "") { IsSoftwareGroup = true, GroupMode = g.IsMultiRoom ? "multi_room" : "software_stereo", Online = usable, Members = homogeneous ? membership.Members.ToArray() : [] };
+            var peers = members.SelectMany(m => m.Peers).ToArray();
+            var homogeneous = !GroupMembership.HasProvenConflict(peers);
+            var usable = homogeneous && members.Length >= 2 && members.All(m => m.Online && (g.IsMultiRoom && m.IsGroup ? m.Complete : !m.IsGroup && m.StereoId.Length == 0)) && peers.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count() == peers.Length && peers.Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() == peers.Length;
+            return new Receiver(g.Id, g.Name, "") { IsSoftwareGroup = true, GroupMode = g.IsMultiRoom ? "multi_room" : "software_stereo", Online = usable, Members = homogeneous ? members : [] };
         }).ToArray();
     }
 
@@ -47,6 +46,8 @@ public static class SoftwareStereo
 
     private static Receiver? FindMember(string id, Receiver[] physical, Receiver[] roots)
     {
+        var nativePair = roots.FirstOrDefault(r => r.IsGroup && r.Id == id);
+        if (nativePair is not null) return nativePair;
         var found = physical.FirstOrDefault(r => r.Id == id || r.Aliases.Contains(id, StringComparer.Ordinal));
         if (found is not null && roots.Any(r => r.IsGroup && r.Members.Any(m => m.Id == found.Id)))
             found = found with { StereoId = found.StereoId.Length > 0 ? found.StereoId : "native" };
@@ -72,5 +73,5 @@ public static class SoftwareStereo
         return true;
     }
 
-    public static IReadOnlyList<Receiver> Candidates(IEnumerable<Receiver> catalog) => catalog.Where(r => !r.IsGroup && r.StereoId.Length == 0).ToArray();
+    public static IReadOnlyList<Receiver> Candidates(IEnumerable<Receiver> catalog, bool multiRoom = false) => catalog.Where(r => r.IsGroup ? multiRoom && !r.IsSoftwareGroup && r.Online && r.Complete : r.StereoId.Length == 0).ToArray();
 }

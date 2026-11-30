@@ -260,6 +260,8 @@
               <Border Style="{StaticResource Card}">
                 <StackPanel>
                   <TextBlock Text="{Binding Name}" FontSize="15" FontWeight="SemiBold"/>
+                  <TextBlock Text="{loc:Text Name}" Margin="0,6,0,0"/>
+                  <TextBox Text="{Binding Options.DisplayName, Mode=TwoWay}" AutomationProperties.Name="{loc:Text Name}" ToolTip="{loc:Text Name}" Margin="0,4,0,0"/>
                   <TextBlock Text="{Binding Detail}" Style="{StaticResource Hint}" Margin="0,4,0,14"/>
                   <Grid Margin="0,0,0,14">
                     <Grid.ColumnDefinitions>
