@@ -227,7 +227,11 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private CancellationTokenSource? _volumeEdit;
     public async Task SetDeviceVolumeAsync(string receiverId, int value)
     {
-        if (Snapshot.Receiver?.IsSoftwareGroup == true) { await SetMemberVolumeAsync(receiverId, value).ConfigureAwait(false); return; }
+        if (Snapshot.Receiver?.IsSoftwareGroup == true)
+        {
+            await SetMemberVolumeAsync(receiverId, value).ConfigureAwait(false);
+            return;
+        }
         CancellationToken token;
         long sequence, epoch;
         lock (_sync)
@@ -325,7 +329,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     public SessionSnapshot Snapshot { get { lock (_sync) return _snapshot; } }
     public event Action<SessionSnapshot>? Changed;
     public bool Muted => _muted;
-    private static ReceiverOptions ProfileOptions(Receiver receiver, Receiver member, AppSettings settings) => settings.ReadOptions(receiver.IsGroup && !receiver.IsSoftwareGroup ? receiver.Id : member.Id);
+    private static ReceiverOptions ProfileOptions(Receiver receiver, Receiver member, AppSettings settings) => settings.ReadOptions(receiver.OptionsIdForPeer(member));
     private static object PeerProfile(Receiver receiver, Receiver member, AppSettings settings, ReceiverProfile? negotiated = null, int? adaptiveTarget = null)
     {
         var options = ProfileOptions(receiver, member, settings);
@@ -341,17 +345,17 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     /// </summary>
     private static int? RememberedVolume(Receiver receiver, Receiver member, AppSettings settings)
     {
-        var options = settings.ReadOptions(receiver.IsSoftwareGroup ? member.Id : receiver.Id);
+        var options = ProfileOptions(receiver, member, settings);
         return options.LastVolume is > 0 and var volume ? volume : null;
     }
     private static int InitialLatency(Receiver receiver, Receiver member, AppSettings settings, ReceiverProfile? negotiated)
     {
-        var target = receiver.IsSoftwareGroup ? member : receiver;
-        if ((settings.ReadOptions(target.Id).LatencyMode ?? settings.LatencyMode) != LatencyPolicy.Mode)
-            return settings.Latency(target);
+        var settingsId = receiver.OptionsIdForPeer(member);
+        var options = settings.ReadOptions(settingsId);
+        if ((options.LatencyMode ?? settings.LatencyMode) != LatencyPolicy.Mode)
+            return settings.Latency(settingsId);
         if (negotiated is null)
         {
-            var options = ProfileOptions(receiver, member, settings);
             return LatencyPolicy.For(receiver, options.Codec == "auto" ? null : options.Codec, options.Timing is not ("ntp")).Initial;
         }
         return LatencyPolicy.For(receiver, negotiated.SelectedCodec, negotiated.SelectedTiming is "ptp" or "follow").Initial;
@@ -363,12 +367,12 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         {
             ["receiver"] = JsonSerializer.Serialize(new { mode = receiver.IsSoftwareGroup ? (receiver.GroupMode.Length > 0 ? receiver.GroupMode : "software_stereo") : receiver.IsGroup ? "native_stereo" : "single",
                 group = receiver.IsGroup && !receiver.IsSoftwareGroup ? receiver.StereoId : null,
-                peers = receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => new { m.Address, m.Port, leader = receiver.IsGroup && m.IsLeader }) }),
+                peers = receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => new { m.Address, m.Port, m.StereoId, leader = receiver.IsGroup && m.IsLeader }) }),
             ["capture"] = JsonSerializer.Serialize(new { settings.CaptureMode, endpoint = settings.EffectiveEndpoint,
                 path = application ? settings.CaptureApplicationPath : null, process = application ? settings.CaptureApplicationInstance?.ProcessId : null,
                 started = application ? settings.CaptureApplicationInstance?.StartedAt : null }),
             ["latency"] = settings.Latency(receiver).ToString(),
-            ["force_latency"] = JsonSerializer.Serialize(receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => settings.ForcesLatency(receiver.IsSoftwareGroup ? m.Id : receiver.Id))),
+            ["force_latency"] = JsonSerializer.Serialize(receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => settings.ForcesLatency(receiver.OptionsIdForPeer(m)))),
             ["sample_rate"] = settings.SampleRate(receiver),
             ["profiles"] = JsonSerializer.Serialize(receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => PeerProfile(receiver, m, settings)))
         };
@@ -390,8 +394,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         if (LatencyPolicy.ForceConflict(settings, receiver) is { } conflict) throw new InvalidOperationException(conflict);
         if (receiver.IsSoftwareGroup)
         {
-            var distinctCount = receiver.Members.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count();
-            var expectedCount = receiver.GroupMode == "multi_room" ? receiver.Members.Length : 2;
+            var distinctCount = receiver.Peers.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count();
+            var expectedCount = receiver.GroupMode == "multi_room" ? receiver.Peers.Count() : 2;
             if (!receiver.Online || distinctCount != expectedCount || (receiver.GroupMode == "multi_room" && expectedCount < 2))
                 throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Multi-room groups require distinct independent receivers.") : L.Get("Stereo groups require two distinct independent receivers."));
         }
@@ -540,9 +544,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             }).ToArray() };
 
         if (!previous.IsSoftwareGroup || !receiver.IsSoftwareGroup) return;
-        foreach (var member in receiver.Members)
+        foreach (var member in receiver.Peers)
         {
-            var old = previous.Members.FirstOrDefault(m => m.Address == member.Address && m.Port == member.Port);
+            var old = previous.Peers.FirstOrDefault(m => m.Address == member.Address && m.Port == member.Port);
             if (old is null || old.Id == member.Id) continue;
             if (_memberHosts.Remove(old.Id, out var host)) _memberHosts[member.Id] = host;
             if (_memberVolumes.Remove(old.Id, out var state)) _memberVolumes[member.Id] = state.Target is null ? state : state.Timeout();
@@ -560,9 +564,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     || receiver.IsGroup != previous.IsGroup || receiver.Id != migrations.GetValueOrDefault(previous.Id, previous.Id)) return;
                 var settings = _settings.Clone();
                 ReceiverCatalog.ApplyMigrations(settings, migrations, previous.Id);
-                var expectedDistinct = receiver.GroupMode == "multi_room" ? receiver.Members.Length : 2;
-                if (receiver.Online && receiver.Complete && (!receiver.IsSoftwareGroup || receiver.Members.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count() == expectedDistinct
-                    && receiver.Members.Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() == expectedDistinct)) _discoveredReceiver = receiver;
+                var expectedDistinct = receiver.GroupMode == "multi_room" ? receiver.Peers.Count() : 2;
+                if (receiver.Online && receiver.Complete && (!receiver.IsSoftwareGroup || receiver.Peers.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count() == expectedDistinct
+                    && receiver.Peers.Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() == expectedDistinct)) _discoveredReceiver = receiver;
                 Receiver Identity(Receiver active, Receiver discovered) => active with { Id = discovered.Id, Name = discovered.Name, DeviceId = discovered.DeviceId,
                     Model = discovered.Model, GroupName = discovered.GroupName, Aliases = discovered.Aliases };
                 var retained = Identity(previous, receiver);
@@ -747,7 +751,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         }
     }
     private static bool UsesAdaptive(AppSettings settings, Receiver receiver) => !LatencyPolicy.Forced(settings, receiver)
-        && (receiver.IsSoftwareGroup ? receiver.Peers : [receiver]).All(r => (settings.ReadOptions(r.Id).LatencyMode ?? settings.LatencyMode) == LatencyPolicy.Mode);
+        && receiver.LatencySettingsIds.All(id => (settings.ReadOptions(id).LatencyMode ?? settings.LatencyMode) == LatencyPolicy.Mode);
     private async Task RunStreamAsync(Receiver receiver, long epoch, SessionStartIntent intent, CancellationToken cancellation)
     {
         var attempts = 0;
@@ -792,7 +796,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 lock (_sync) _adaptive.BeginAttempt(_settings.Latency(receiver));
                 try
                 {
-                    lock (_sync) { if (epoch == _generation) { _diagnostics = _diagnostics with { Transport = null, Warnings = [], Negotiated = [], ClockStatus = null }; _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear(); foreach (var pair in hosts) _memberHosts[pair.Key] = pair.Value; _volumeEdit?.Cancel(); _snapshot = _snapshot with { Metrics = null }; } }
+                    lock (_sync) { if (epoch == _generation) { _diagnostics = _diagnostics with { Transport = null, Warnings = [], Negotiated = [], ClockStatus = null }; _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear(); foreach (var member in receiver.Members) _memberHosts[member.Id] = member.IsGroup ? member.Id : hosts[member.Id]; _volumeEdit?.Cancel(); _snapshot = _snapshot with { Metrics = null }; } }
                     Publish(epoch, PlaybackState.Connecting, attempts > 0 ? L.Format("Reconnecting ({0}/{1})", attempts, settings.MaxReconnectAttempts) : L.Get("Connecting…"));
                     var deadline = DateTime.UtcNow + _timing.Connect;
                     await connection.SendAsync(session, "hello", null, cancellation).ConfigureAwait(false);
@@ -835,6 +839,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         };
                         // Only send the field when the engine understands it, so an
                         // older engine keeps reading the receiver's own volume.
+                        if (receiver.GroupMode == "multi_room" && member.StereoId.Length > 0) peer["group_id"] = member.StereoId;
                         if (restoreVolume && RememberedVolume(receiver, member, settings) is { } volume) peer["volume"] = volume;
                         peers.Add(peer);
                     }
@@ -970,7 +975,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         else if (kind == "device_volume" && AcceptsVolumeReads() && receiver.IsSoftwareGroup)
                         {
-                            lock (_sync) { if (epoch != _generation) continue; var id = _memberHosts.FirstOrDefault(p => p.Value == item.Text("host")).Key; if (id is not null) _memberVolumes[id] = (_memberVolumes.GetValueOrDefault(id) ?? new()).Receive(item); }
+                            var scope = item.Text("volume_scope");
+                            if (string.IsNullOrEmpty(scope)) scope = item.Text("host");
+                            lock (_sync) { if (epoch != _generation) continue; var id = _memberHosts.FirstOrDefault(p => p.Value == scope).Key; if (id is not null) _memberVolumes[id] = (_memberVolumes.GetValueOrDefault(id) ?? new()).Receive(item); }
                             PublishCurrent(epoch);
                         }
                         else if (kind == "device_volume" && AcceptsVolumeReads() && item.Text("host") == volumeHost)

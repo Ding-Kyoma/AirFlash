@@ -5,6 +5,47 @@ namespace AirFlash.Tests;
 public sealed class SoftwareStereoTests
 {
     [Fact]
+    public void NativePairIsOneMultiRoomChoiceAndStreamsToBothPeers()
+    {
+        var left = Pod("a", "10.0.0.1", AirPlayRouting.AirPlay2Feature, "366.0") with { StereoId = "pair" };
+        var right = Pod("b", "10.0.0.2", AirPlayRouting.AirPlay2Feature, "366.0") with { StereoId = "pair" };
+        var pair = left with { Id = "stereo:pair", Members = [left, right] };
+        var other = Pod("c", "10.0.0.3", AirPlayRouting.AirPlay2Feature, "366.0") with { Model = "AirPort Express" };
+        var settings = new AppSettings();
+        settings.SoftwareGroups.Add(new() { GroupMode = "multi_room", Members = [
+            new() { ReceiverId = pair.Id, OffsetMs = 15 }, new() { ReceiverId = other.Id }
+        ] });
+        Assert.Null(settings.Validate());
+        Assert.Contains(pair, SoftwareStereo.Candidates([pair, other], multiRoom: true));
+        var group = SoftwareStereo.Resolve([pair, other], settings).Single();
+        Assert.True(group.Online && group.Complete);
+        Assert.Equal(2, group.Members.Length);
+        Assert.Equal(new[] { "a", "b", "c" }, group.Peers.Select(p => p.Id));
+        Assert.Equal(new[] { 15, 15, 0 }, group.Peers.Select(p => p.SyncOffsetMs));
+        Assert.False(SoftwareStereo.Resolve([pair with { Members = [left] }, other], settings).Single().Online);
+        var classic = other with { Features = 0 };
+        var membership = new GroupMembership();
+        Assert.True(membership.TryAdd(pair));
+        Assert.False(membership.TryAdd(classic));
+        Assert.False(SoftwareStereo.Resolve([pair, classic], settings).Single().Online);
+    }
+
+    [Fact]
+    public void ReceiverDisplayNameSurvivesCopyAndIdentityMigrationAndCanBeCleared()
+    {
+        var settings = new AppSettings();
+        settings.Options("old").DisplayName = "  Living room  ";
+        var copy = settings.Clone();
+        ReceiverCatalog.ApplyMigrations(copy, new Dictionary<string, string> { ["old"] = "new" });
+        Assert.Equal("Living room", copy.ReadOptions("new").DisplayName);
+        var receiver = Pod("new", "10.0.0.1");
+        Assert.Equal(receiver with { Name = "Living room" }, copy.WithDisplayName(receiver));
+        copy.Options("new").DisplayName = " ";
+        Assert.Equal(receiver, copy.WithDisplayName(receiver));
+        Assert.Null(copy.ReadOptions("new").DisplayName);
+    }
+
+    [Fact]
     public void LoadingNullGroupsAndSavingLegacyObjectsUsesSchemaFour()
     {
         var root = Path.Combine(Path.GetTempPath(), "airflash-v3-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(root);

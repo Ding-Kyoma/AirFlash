@@ -156,3 +156,31 @@ fn remembered_volume_is_written_before_the_first_event() {
     drop(worker);
     server.join().unwrap();
 }
+
+#[test]
+fn multi_room_mute_and_restore_use_both_peers_of_one_pair() {
+    let (left, l, _, stop_l, server_l) = fake(40, false);
+    let (right, r, _, stop_r, server_r) = fake(40, false);
+    let (other_l, ol, _, stop_ol, server_ol) = fake(55, false);
+    let (other_r, or, _, stop_or, server_or) = fake(55, false);
+    let control = Control::default();
+    let bedroom = Worker::start_scoped(vec![left, right], control.clone(), "stereo:bed".into(), None).unwrap();
+    let living = Worker::start_scoped(vec![other_l, other_r], control.clone(), "stereo:living".into(), None).unwrap();
+    for (sequence, percent) in [(1, 0), (2, 40)] {
+        control.set_member("stereo:bed", Command { sequence, percent });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = bedroom.events.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
+            if event["sequence"] == sequence && event["status"] == "confirmed" {
+                assert_eq!(event["available"], true);
+                assert_eq!(event["volume_scope"], "stereo:bed");
+                break;
+            }
+        }
+        assert_eq!([l.load(Ordering::Relaxed), r.load(Ordering::Relaxed)], [percent; 2]);
+        assert_eq!([ol.load(Ordering::Relaxed), or.load(Ordering::Relaxed)], [55; 2]);
+    }
+    drop((bedroom, living));
+    for stop in [stop_l, stop_r, stop_ol, stop_or] { stop.cancel(); }
+    for server in [server_l, server_r, server_ol, server_or] { server.join().unwrap(); }
+}
