@@ -8,10 +8,12 @@ public sealed class ReceiverOptions : ObservableObject
 {
     public void CopyFrom(ReceiverOptions source)
     {
-        AutoConnect = source.AutoConnect; Hidden = source.Hidden; Volume = source.Volume; LastVolume = source.LastVolume;
+        DisplayName = source.DisplayName; AutoConnect = source.AutoConnect; Hidden = source.Hidden; Volume = source.Volume; LastVolume = source.LastVolume;
         LatencyMode = source.LatencyMode; CustomBufferMs = source.CustomBufferMs; ForceLatency = source.ForceLatency; StandbySeconds = source.StandbySeconds;
         Codec = source.Codec; SampleRate = source.SampleRate; Transport = source.Transport; Timing = source.Timing;
     }
+    private string? _displayName;
+    public string? DisplayName { get => _displayName; set => Set(ref _displayName, string.IsNullOrWhiteSpace(value) ? null : value.Trim()); }
     private bool? _AutoConnect = null;
     public bool? AutoConnect { get => _AutoConnect; set => Set(ref _AutoConnect, value); }
     private bool _Hidden = false;
@@ -161,6 +163,7 @@ public sealed class AppSettings : ObservableObject
         if (!Receivers.TryGetValue(id, out var options)) Receivers[id] = options = new();
         return options;
     }
+    public Receiver WithDisplayName(Receiver receiver) => ReadOptions(receiver.Id).DisplayName is { } name ? receiver with { Name = name } : receiver;
     public ReceiverOptions ReadOptions(string id) => Receivers.GetValueOrDefault(id) ?? new();
     public int Latency(string id)
     {
@@ -222,7 +225,7 @@ public sealed class AppSettings : ObservableObject
                 foreach (var member in group.Members)
                 {
                     var id = member.ReceiverId;
-                    if (string.IsNullOrWhiteSpace(id) || id.StartsWith("software:", StringComparison.Ordinal) || id.StartsWith("stereo:", StringComparison.Ordinal) || !members.Add(ReceiverIdentity.Resolve(id, ReceiverAliases))) return L.Get("Multi-room groups require distinct independent receivers.");
+                    if (string.IsNullOrWhiteSpace(id) || id.StartsWith("software:", StringComparison.Ordinal) || !members.Add(ReceiverIdentity.Resolve(id, ReceiverAliases))) return L.Get("Multi-room groups require distinct independent receivers.");
                     if (member.OffsetMs is < -500 or > 500) return L.Get("Synchronization offset must be between -500 and 500 ms.");
                 }
             }

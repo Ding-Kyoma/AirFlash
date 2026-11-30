@@ -29,6 +29,8 @@ use uuid::Uuid;
 pub struct Peer {
     #[serde(default)]
     pub receiver_id: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
     pub host: IpAddr,
     #[serde(default = "default_port")]
     pub port: u16,
@@ -748,7 +750,7 @@ impl Member {
             ("groupContainsGroupLeader", Value::Boolean(false)),
             ("senderSupportsRelay", Value::Boolean(false)),
         ];
-        if let Some(group) = &options.group_id {
+        if let Some(group) = peer.group_id.as_ref().or(options.group_id.as_ref()) {
             setup.push(("groupUUID", string(group)));
         }
         let timing_peer_id = Uuid::new_v4().to_string();
@@ -2308,13 +2310,18 @@ fn send_packets(
         .map(|m| (m.peer.host.to_string(), m.uri.clone(), m.conn.clone()))
         .collect::<Vec<_>>();
     let volume_workers = if options.group_mode == "software_stereo" || options.group_mode == "multi_room" {
-        members
-            .iter()
-            .zip(volume_peers.iter().cloned())
-            .map(|(member, peer)| {
-                crate::volume::Worker::start_member(peer, volume.clone(), member.peer.volume)
-            })
-            .collect::<Result<Vec<_>>>()?
+        let mut rooms = std::collections::BTreeMap::<String, (Vec<crate::volume::Peer>, Option<u8>)>::new();
+        for (member, peer) in members.iter().zip(volume_peers.iter().cloned()) {
+            let scope = member.peer.group_id.as_ref()
+                .filter(|_| options.group_mode == "multi_room")
+                .map_or_else(|| peer.0.clone(), |id| format!("stereo:{id}"));
+            let (room_peers, initial) = rooms.entry(scope).or_default();
+            room_peers.push(peer);
+            *initial = initial.or(member.peer.volume);
+        }
+        rooms.into_iter().map(|(scope, (peers, initial))|
+            crate::volume::Worker::start_scoped(peers, volume.clone(), scope, initial)
+        ).collect::<Result<Vec<_>>>()?
     } else {
         let initial = members.iter().find_map(|member| member.peer.volume);
         vec![crate::volume::Worker::start(volume_peers.clone(), volume, initial)?]
@@ -4139,6 +4146,7 @@ mod tests {
             compat: crate::profile::CompatProfile::unnegotiated(),
             peer: Peer {
                 receiver_id: String::new(),
+                group_id: None,
                 host: "127.0.0.1".parse().unwrap(),
                 port,
                 codecs: vec![],
@@ -4739,6 +4747,7 @@ mod tests {
                 .into_iter()
                 .map(|addr| Peer {
                     receiver_id: String::new(),
+                    group_id: None,
                     host: addr.ip(),
                     port: addr.port(),
                     codecs: vec![],
@@ -6650,6 +6659,7 @@ mod tests {
             sound_glow: crate::sound_glow::Control::default(),
             peers: vec![Peer {
                 receiver_id: String::new(),
+                group_id: None,
                 host: "127.0.0.1".parse().unwrap(),
                 port: 7000,
                 codecs: Vec::new(),
@@ -6714,6 +6724,7 @@ mod tests {
     fn multi_room_options_validation() {
         let make_peer = |ip: &str, ch: crate::profile::Channel| Peer {
             receiver_id: "pod".into(),
+            group_id: None,
             host: ip.parse().unwrap(),
             port: 7000,
             codecs: vec![],

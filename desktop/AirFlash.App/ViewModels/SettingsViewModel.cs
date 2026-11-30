@@ -77,6 +77,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     public RelayCommand RefreshAdaptersCommand { get; }
     public ObservableCollection<ReceiverEditor> Receivers { get; } = [];
     public ObservableCollection<SoftwareGroupEditor> Groups { get; } = [];
+    public ObservableCollection<Receiver> MultiRoomCandidates { get; } = [];
     public ObservableCollection<Receiver> GroupCandidates { get; } = [];
     public RelayCommand AddGroupCommand { get; }
     public RelayCommand AddMultiRoomGroupCommand { get; }
@@ -137,7 +138,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         });
         AddReceiverCommand = new(() => { if (CanEdit) AddReceiverRequested?.Invoke(); }, () => CanEdit);
         AddGroupCommand = new(AddGroup, () => CanEdit && GroupCandidates.Count >= 2);
-        AddMultiRoomGroupCommand = new(AddMultiRoomGroup, () => CanEdit && GroupCandidates.Count >= 2);
+        AddMultiRoomGroupCommand = new(AddMultiRoomGroup, () => CanEdit && MultiRoomCandidates.Count >= 2);
         LicensesCommand = new(() => new Ui.LicensesWindow().Show());
         Draft.PropertyChanged += DraftChanged;
         Draft.ManualReceivers.CollectionChanged += ManualChanged;
@@ -183,7 +184,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     {
         if (!CanEdit) return;
         var used = Draft.SoftwareGroups.SelectMany(g => g.MemberIds).ToHashSet();
-        var candidates = GroupCandidates.Where(r => !used.Contains(r.Id)).ToArray();
+        var candidates = MultiRoomCandidates.Where(r => !used.Contains(r.Id)).ToArray();
         if (candidates.Length < 2) { Error = L.Get("Multi-room groups require at least two distinct independent receivers."); return; }
         string? refusal = null;
         for (var i = 0; i < candidates.Length; i++)
@@ -216,7 +217,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     {
         foreach (var row in Groups.Where(r => !Draft.SoftwareGroups.Contains(r.Group)).ToArray()) { row.Dispose(); Groups.Remove(row); }
         foreach (var group in Draft.SoftwareGroups)
-            if (Groups.All(r => r.Group != group)) Groups.Add(new(group, GroupCandidates, () => { if (CanEdit) SoftwareStereo.Split(Draft, group.Id); }, () => { RefreshGroupProfiles(); RefreshValidation(); }, () => CanEdit));
+            if (Groups.All(r => r.Group != group)) Groups.Add(new(group, group.IsMultiRoom ? MultiRoomCandidates : GroupCandidates, () => { if (CanEdit) SoftwareStereo.Split(Draft, group.Id); }, () => { RefreshGroupProfiles(); RefreshValidation(); }, () => CanEdit));
         RefreshGroupProfiles();
         AddGroupCommand.Refresh();
         AddMultiRoomGroupCommand.Refresh();
@@ -356,16 +357,26 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         _baseline.ReceiverAliases = new(App.Settings.ReceiverAliases, StringComparer.Ordinal);
         var manualIds = Draft.ManualReceivers.Select(r => r.Id).ToHashSet();
         var catalog = App.AllReceivers.Where(r => !r.IsSoftwareGroup && (!r.IsManual || manualIds.Contains(r.Id))).ToDictionary(r => r.Id);
-        foreach (var manual in Draft.ManualReceivers) catalog[manual.Id] = new(manual.Id, manual.Name, manual.Host, manual.Port) { IsManual = true };
-        var candidates = SoftwareStereo.Candidates(catalog.Values).OrderBy(r => r.Name).ToList();
-        foreach (var id in Draft.SoftwareGroups.SelectMany(g => g.MemberIds))
-            if (candidates.All(r => r.Id != id)) candidates.Add(Receiver.Offline(id));
-        foreach (var old in GroupCandidates.Where(r => candidates.All(c => c.Id != r.Id)).ToArray()) GroupCandidates.Remove(old);
-        foreach (var candidate in candidates) if (GroupCandidates.All(r => r.Id != candidate.Id)) GroupCandidates.Add(candidate);
+        foreach (var manual in Draft.ManualReceivers) catalog[manual.Id] = Draft.WithDisplayName(new(manual.Id, manual.Name, manual.Host, manual.Port) { IsManual = true });
+        void UpdateCandidates(ObservableCollection<Receiver> target, bool multiRoom)
+        {
+            var candidates = SoftwareStereo.Candidates(catalog.Values, multiRoom).OrderBy(r => r.Name).ToList();
+            foreach (var id in Draft.SoftwareGroups.Where(g => g.IsMultiRoom == multiRoom).SelectMany(g => g.MemberIds).Distinct())
+                if (candidates.All(r => r.Id != id)) candidates.Add(Draft.WithDisplayName(Receiver.Offline(id)));
+            foreach (var old in target.Where(r => candidates.All(c => c.Id != r.Id)).ToArray()) target.Remove(old);
+            foreach (var candidate in candidates)
+            {
+                var old = target.FirstOrDefault(r => r.Id == candidate.Id);
+                if (old is null) target.Add(candidate);
+                else if (old != candidate) target[target.IndexOf(old)] = candidate;
+            }
+        }
+        UpdateCandidates(GroupCandidates, false);
+        UpdateCandidates(MultiRoomCandidates, true);
         RefreshGroups();
         if (Draft.DiscoveryInterfaceId.Length == 0)
             foreach (var id in Draft.Receivers.Keys)
-                if (!ReceiverCatalog.IsCoveredMember(id, App.AllReceivers)) catalog.TryAdd(id, Receiver.Offline(id));
+                if (!ReceiverCatalog.IsCoveredMember(id, App.AllReceivers)) catalog.TryAdd(id, Draft.WithDisplayName(Receiver.Offline(id)));
         foreach (var row in Receivers.Where(r => !catalog.ContainsKey(r.Receiver.Id)).ToArray()) { row.Dispose(); Receivers.Remove(row); }
         var index = 0;
         foreach (var receiver in catalog.Values.OrderBy(r => r.Name))
@@ -426,7 +437,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
             var memberIds = group.Group.MemberIds.ToArray();
             var memberRows = memberIds.Select(id => Receivers.FirstOrDefault(r => r.Receiver.Id == id)).ToArray();
             var members = memberRows.Where(r => r is not null).SelectMany(r => r!.Capabilities.Members).ToArray();
-            var expectedCount = memberIds.Length;
+            var expectedCount = memberRows.Sum(r => r?.Receiver.Peers.Count() ?? 0);
             group.RefreshRates(memberRows.All(r => r is not null) && members.Length == expectedCount ? new(members) : ReceiverCapabilitySet.Unknown, Draft);
             group.RefreshMembership();
         }

@@ -23,7 +23,7 @@ public sealed record Receiver(string Id, string Name, string Address, int Port =
     public int SyncOffsetMs { get; init; }
     public string[] Aliases { get; init; } = [];
     public bool IsGroup => IsSoftwareGroup || Members.Length > 0 || Id.StartsWith("stereo:", StringComparison.Ordinal);
-    public bool Complete => !IsGroup || (IsSoftwareGroup ? Members.Length >= 2 : Members.Length == 2) && Members.All(m => m.Online && !m.IsGroup && (!IsSoftwareGroup || m.StereoId.Length == 0));
+    public bool Complete => !IsGroup || (IsSoftwareGroup ? Members.Length >= 2 : Members.Length == 2) && Members.All(m => m.Online && (GroupMode == "multi_room" && m.IsGroup ? !m.IsSoftwareGroup && m.Complete : !m.IsGroup && (!IsSoftwareGroup || m.StereoId.Length == 0)));
     /// <summary>TXT-only four-state label; missing features never become classic.</summary>
     public AirPlayCapability Support => AirPlayCapabilityClassifier.Classify(Features, SourceVersion);
     /// <summary>WAC's routing predicate: TXT bit 40 and <c>srcvers &gt;= 354.54.6</c>.</summary>
@@ -37,7 +37,7 @@ public sealed record Receiver(string Id, string Name, string Address, int Port =
     };
     private string BaseDetail => Model.Length > 0 ? Model : L.Get("AirFlash receiver");
     public string Detail => IsSoftwareGroup ? (GroupMode == "multi_room" ? (Members.Length > 0 ? L.Format("Multi-room · {0} speakers", Members.Length) : L.Get("Multi-room")) : L.Get("Software stereo · experimental")) : IsGroup ? L.Format("HomePod stereo · {0}/2", Members.Length) : $"{BaseDetail} · {CapabilityDetail}";
-    [JsonIgnore] public IEnumerable<Receiver> Peers => IsGroup ? Members : [this];
+    [JsonIgnore] public IEnumerable<Receiver> Peers => GroupMode == "multi_room" ? Members.SelectMany(m => m.IsGroup ? m.Members.Select(p => p with { SyncOffsetMs = m.SyncOffsetMs }) : new[] { m }) : IsGroup ? Members : [this];
     public string TransportKey => string.Join(";", Peers.OrderBy(p => p.Address, StringComparer.Ordinal).ThenBy(p => p.Port).Select(p => $"{p.Address}:{p.Port}:{(IsGroup && p.IsLeader)}:{p.Channel}:{p.SyncOffsetMs}"));
     public static string PhysicalKey(string identity, string address) => string.IsNullOrWhiteSpace(identity) ? address : ReceiverIdentity.Normalize(identity);
     public static Receiver Offline(string id) => ReceiverIdentity.TryEndpoint(id, out var address, out var port)

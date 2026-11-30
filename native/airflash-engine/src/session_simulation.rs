@@ -243,6 +243,7 @@ fn mock_with_cancel_and_model(
         udp.local_addr().unwrap().port()
     };
     let peer = Peer {
+        group_id: None,
         receiver_id: String::new(),
         host: ip.parse().unwrap(),
         port: control.local_addr().unwrap().port(),

@@ -15,28 +15,28 @@ pub struct Command {
     pub percent: u8,
 }
 #[derive(Clone, Default)]
-pub struct Control(Arc<Mutex<std::collections::HashMap<String, Command>>>);
+pub struct Control(Arc<Mutex<std::collections::HashMap<String, Option<Command>>>>);
 impl Control {
     pub fn set(&self, command: Command) {
+        self.register("");
         self.set_member("", command);
+    }
+    fn register(&self, scope: &str) {
+        self.0.lock().unwrap().entry(scope.to_owned()).or_default();
     }
     pub fn set_member(&self, host: &str, command: Command) {
         let mut latest = self.0.lock().unwrap();
-        if !latest.contains_key(host) && latest.len() >= 3 {
-            return;
-        }
-        if latest
-            .get(host)
-            .is_none_or(|old| command.sequence > old.sequence)
-        {
-            latest.insert(host.to_owned(), command);
+        if let Some(slot) = latest.get_mut(host) {
+            if slot.is_none_or(|old| command.sequence > old.sequence) {
+                *slot = Some(command);
+            }
         }
     }
     fn latest(&self) -> Option<Command> {
         self.for_host("")
     }
     fn for_host(&self, host: &str) -> Option<Command> {
-        self.0.lock().unwrap().get(host).copied()
+        self.0.lock().unwrap().get(host).copied().flatten()
     }
 }
 pub type Peer = (String, String, Arc<Mutex<Connection>>);
@@ -122,17 +122,14 @@ impl Worker {
     pub fn start(peers: Vec<Peer>, control: Control, initial: Option<u8>) -> Result<Self> {
         Self::start_scoped(peers, control, String::new(), initial)
     }
-    pub fn start_member(peer: Peer, control: Control, initial: Option<u8>) -> Result<Self> {
-        let host = peer.0.clone();
-        Self::start_scoped(vec![peer], control, host, initial)
-    }
-    fn start_scoped(
+    pub fn start_scoped(
         peers: Vec<Peer>,
         control: Control,
         scope: String,
         initial: Option<u8>,
     ) -> Result<Self> {
         ensure!(!peers.is_empty(), "volume worker requires a receiver");
+        control.register(&scope);
         let stop = Cancellation::default();
         let done = stop.clone();
         let (tx, events) = mpsc::sync_channel(32);
@@ -190,7 +187,7 @@ impl Worker {
                     }
                 }
                 let status = pending.status(&values, Instant::now());
-                let event = json!({"event":"device_volume", "host":peers[0].0,
+                let event = json!({"event":"device_volume", "host":peers[0].0, "volume_scope":scope,
                     "sequence":pending.command.map_or(0, |c| c.sequence),
                     "volume":values[0], "available":values.iter().all(Option::is_some),
                     "status":status, "message":errors.join("; "),
@@ -264,6 +261,24 @@ mod tests {
             pending.status(&[None], now + Duration::from_secs(4)),
             "unsynced"
         );
+    }
+    #[test]
+    fn both_stereo_pairs_can_mute_and_raise_volume() {
+        let hosts = ["living-left", "living-right", "bed-left", "bed-right"];
+        let control = Control::default();
+        for host in hosts { control.register(host); }
+        for (i, host) in hosts.iter().enumerate() {
+            control.set_member(host, Command { sequence: i as u64 + 1, percent: 0 });
+        }
+        for host in hosts {
+            assert_eq!(control.for_host(host).map(|c| c.percent), Some(0), "{host}");
+        }
+        for host in &hosts[2..] {
+            control.set_member(host, Command { sequence: 5, percent: 35 });
+        }
+        for (i, host) in hosts.iter().enumerate() {
+            assert_eq!(control.for_host(host).unwrap().percent, if i < 2 { 0 } else { 35 });
+        }
     }
     #[test]
     fn latest_command_wins() {

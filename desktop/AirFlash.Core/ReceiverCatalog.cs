@@ -93,6 +93,7 @@ public static class ReceiverCatalog
                 var options = keys.Select(id => settings.Receivers[id]).ToArray();
                 var merged = new ReceiverOptions
                 {
+                    DisplayName = options.Select(o => o.DisplayName).FirstOrDefault(name => name is not null),
                     Hidden = options.Any(o => o.Hidden), AutoConnect = options.Any(o => o.AutoConnect == false) ? false : options.Select(o => o.AutoConnect).FirstOrDefault(v => v.HasValue),
                     Volume = options.Select(o => o.Volume).FirstOrDefault(v => v.HasValue), LastVolume = options.Select(o => o.LastVolume).FirstOrDefault(v => v.HasValue), LatencyMode = options.Select(o => o.LatencyMode).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)),
                     ForceLatency = options.Select(o => o.ForceLatency).FirstOrDefault(v => v.HasValue),

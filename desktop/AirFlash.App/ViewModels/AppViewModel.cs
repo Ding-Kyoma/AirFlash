@@ -48,7 +48,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private readonly CancellationTokenSource _nowPlayingStop;
     private readonly Task _nowPlayingWork;
     public ObservableCollection<ReceiverViewModel> Receivers { get; } = [];
-    public IReadOnlyList<Receiver> AllReceivers => _known.Values.Concat(SoftwareStereo.Resolve(_known.Values, _settings)).OrderBy(r => r.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+    public IReadOnlyList<Receiver> AllReceivers => _known.Values.Concat(SoftwareStereo.Resolve(_known.Values, _settings)).Select(_settings.WithDisplayName).OrderBy(r => r.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
     public AppSettings Settings => _settings;
     public SessionSnapshot Snapshot => _snapshot;
     private Task? _stopTask;
@@ -375,7 +375,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             if (current.IsSoftwareGroup)
             {
                 var resolved = SoftwareStereo.Resolve(_known.Values, _settings).FirstOrDefault(r => r.Id == id);
-                if (resolved?.Members.Any(m => m.IsGroup || m.StereoId.Length > 0) == true)
+                if (resolved?.Members.Any(m => m.IsGroup ? resolved.GroupMode != "multi_room" : m.StereoId.Length > 0) == true)
                 {
                     if (await Session.StopForDiscoveryConflictAsync(discoverySession))
                         ShowError(new IOException(L.Get("Stereo groups require two distinct independent receivers.")));
@@ -829,7 +829,7 @@ public sealed class ReceiverViewModel : ObservableObject
     public AsyncCommand MuteCommand { get; }
     public void Refresh()
     {
-        var members = Receiver.IsSoftwareGroup ? Receiver.Members : [];
+        var members = Receiver.IsSoftwareGroup ? Receiver.Members.Select(_app.Settings.WithDisplayName).ToArray() : [];
         foreach (var row in MemberVolumes.Where(r => members.All(m => m.Id != r.Receiver.Id)).ToArray()) MemberVolumes.Remove(row);
         foreach (var member in members)
         { var row = MemberVolumes.FirstOrDefault(r => r.Receiver.Id == member.Id); if (row is null) MemberVolumes.Add(row = new(_app, member)); else row.Receiver = member; row.Refresh(); }
