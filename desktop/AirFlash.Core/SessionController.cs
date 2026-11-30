@@ -329,7 +329,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     public SessionSnapshot Snapshot { get { lock (_sync) return _snapshot; } }
     public event Action<SessionSnapshot>? Changed;
     public bool Muted => _muted;
-    private static ReceiverOptions ProfileOptions(Receiver receiver, Receiver member, AppSettings settings) => settings.ReadOptions(member.StereoId.Length > 0 && receiver.GroupMode == "multi_room" ? $"stereo:{member.StereoId}" : receiver.IsGroup && !receiver.IsSoftwareGroup ? receiver.Id : member.Id);
+    private static ReceiverOptions ProfileOptions(Receiver receiver, Receiver member, AppSettings settings) => settings.ReadOptions(receiver.OptionsIdForPeer(member));
     private static object PeerProfile(Receiver receiver, Receiver member, AppSettings settings, ReceiverProfile? negotiated = null, int? adaptiveTarget = null)
     {
         var options = ProfileOptions(receiver, member, settings);
@@ -350,12 +350,12 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     private static int InitialLatency(Receiver receiver, Receiver member, AppSettings settings, ReceiverProfile? negotiated)
     {
-        var target = receiver.IsSoftwareGroup ? member : receiver;
-        if ((settings.ReadOptions(target.Id).LatencyMode ?? settings.LatencyMode) != LatencyPolicy.Mode)
-            return settings.Latency(target);
+        var settingsId = receiver.OptionsIdForPeer(member);
+        var options = settings.ReadOptions(settingsId);
+        if ((options.LatencyMode ?? settings.LatencyMode) != LatencyPolicy.Mode)
+            return settings.Latency(settingsId);
         if (negotiated is null)
         {
-            var options = ProfileOptions(receiver, member, settings);
             return LatencyPolicy.For(receiver, options.Codec == "auto" ? null : options.Codec, options.Timing is not ("ntp")).Initial;
         }
         return LatencyPolicy.For(receiver, negotiated.SelectedCodec, negotiated.SelectedTiming is "ptp" or "follow").Initial;
@@ -372,7 +372,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 path = application ? settings.CaptureApplicationPath : null, process = application ? settings.CaptureApplicationInstance?.ProcessId : null,
                 started = application ? settings.CaptureApplicationInstance?.StartedAt : null }),
             ["latency"] = settings.Latency(receiver).ToString(),
-            ["force_latency"] = JsonSerializer.Serialize(receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => settings.ForcesLatency(receiver.IsSoftwareGroup ? m.Id : receiver.Id))),
+            ["force_latency"] = JsonSerializer.Serialize(receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => settings.ForcesLatency(receiver.OptionsIdForPeer(m)))),
             ["sample_rate"] = settings.SampleRate(receiver),
             ["profiles"] = JsonSerializer.Serialize(receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => PeerProfile(receiver, m, settings)))
         };
@@ -751,7 +751,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         }
     }
     private static bool UsesAdaptive(AppSettings settings, Receiver receiver) => !LatencyPolicy.Forced(settings, receiver)
-        && (receiver.IsSoftwareGroup ? receiver.Peers : [receiver]).All(r => (settings.ReadOptions(r.Id).LatencyMode ?? settings.LatencyMode) == LatencyPolicy.Mode);
+        && receiver.LatencySettingsIds.All(id => (settings.ReadOptions(id).LatencyMode ?? settings.LatencyMode) == LatencyPolicy.Mode);
     private async Task RunStreamAsync(Receiver receiver, long epoch, SessionStartIntent intent, CancellationToken cancellation)
     {
         var attempts = 0;

@@ -7,10 +7,10 @@ public sealed class SoftwareStereoTests
     [Fact]
     public void NativePairIsOneMultiRoomChoiceAndStreamsToBothPeers()
     {
-        var left = Pod("a", "10.0.0.1") with { StereoId = "pair" };
-        var right = Pod("b", "10.0.0.2") with { StereoId = "pair" };
+        var left = Pod("a", "10.0.0.1", AirPlayRouting.AirPlay2Feature, "366.0") with { StereoId = "pair" };
+        var right = Pod("b", "10.0.0.2", AirPlayRouting.AirPlay2Feature, "366.0") with { StereoId = "pair" };
         var pair = left with { Id = "stereo:pair", Members = [left, right] };
-        var other = Pod("c", "10.0.0.3");
+        var other = Pod("c", "10.0.0.3", AirPlayRouting.AirPlay2Feature, "366.0") with { Model = "AirPort Express" };
         var settings = new AppSettings();
         settings.SoftwareGroups.Add(new() { GroupMode = "multi_room", Members = [
             new() { ReceiverId = pair.Id, OffsetMs = 15 }, new() { ReceiverId = other.Id }
@@ -23,6 +23,11 @@ public sealed class SoftwareStereoTests
         Assert.Equal(new[] { "a", "b", "c" }, group.Peers.Select(p => p.Id));
         Assert.Equal(new[] { 15, 15, 0 }, group.Peers.Select(p => p.SyncOffsetMs));
         Assert.False(SoftwareStereo.Resolve([pair with { Members = [left] }, other], settings).Single().Online);
+        var classic = other with { Features = 0 };
+        var membership = new GroupMembership();
+        Assert.True(membership.TryAdd(pair));
+        Assert.False(membership.TryAdd(classic));
+        Assert.False(SoftwareStereo.Resolve([pair, classic], settings).Single().Online);
     }
 
     [Fact]

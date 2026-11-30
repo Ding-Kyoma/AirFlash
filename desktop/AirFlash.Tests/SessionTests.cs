@@ -1679,35 +1679,72 @@ public sealed class SessionTests
         Assert.Equal(-20, start.GetProperty("peers")[1].GetProperty("profile").Integer("sync_offset_ms"));
         Assert.Equal(35, start.GetProperty("peers")[2].GetProperty("profile").Integer("sync_offset_ms"));
     }
-    [Fact]
-    public async Task MultiRoomStartSendsNativeGroupIdOnlyToHomeTheaterPeers()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MultiRoomStartAndReconnectUseTheHomeTheaterSettings(bool forceLatency)
     {
         var connection = new FakeConnection { SupportsInitialVolume = true };
+        var retry = new FakeConnection { SupportsInitialVolume = true };
         var settings = Settings();
-        settings.Options("stereo:home").LastVolume = 100;
+        settings.LatencyMode = LatencyPolicy.Mode;
+        settings.ForceReconnect = true;
+        var theater = settings.Options("stereo:home");
+        theater.LastVolume = 100;
+        theater.LatencyMode = "custom";
+        theater.CustomBufferMs = 375;
+        theater.ForceLatency = forceLatency;
         settings.Options("a").LastVolume = 20;
-        settings.Options("b").LastVolume = 20;
+        settings.Options("b").LatencyMode = "buffered";
         var left = Pod("a") with { StereoId = "home", IsLeader = true };
         var right = Pod("b") with { StereoId = "home", Address = "127.0.0.2" };
         var native = left with { Id = "stereo:home", Members = [left, right] };
-        var other = Pod("c") with { Address = "127.0.0.3" };
+        var other = Pod("c") with { Address = "127.0.0.3", Model = "AirPort Express" };
+        if (forceLatency)
+        {
+            var airport = settings.Options(other.Id);
+            airport.LatencyMode = "custom";
+            airport.CustomBufferMs = 375;
+            airport.ForceLatency = true;
+        }
         settings.SoftwareGroups.Add(new() { GroupMode = "multi_room", Members = [
             new() { ReceiverId = native.Id, OffsetMs = -20 }, new() { ReceiverId = other.Id }
         ] });
         var receiver = SoftwareStereo.Resolve([native, other], settings).Single();
-        await using var controller = new SessionController(new FakeFactory(connection), new FakeAudio(), timing: Fast);
+        await using var controller = new SessionController(new FakeFactory(connection, retry), new FakeAudio(), timing: Fast);
         await controller.StartAsync(receiver, settings);
         await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
-        var start = connection.Commands.Single(c => c.Command == "start").Parameters;
-        var peers = start.GetProperty("peers").EnumerateArray().ToDictionary(p => p.Text("receiver_id"));
-        Assert.Equal(3, peers.Count);
-        foreach (var id in new[] { "a", "b" })
+        CheckStart(connection);
+        connection.EmitData(new { @event = "error", host = "127.0.0.2", channel = "events", code = "peer_closed", retryable = true, message = "member disconnected" });
+        await retry.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        CheckStart(retry);
+
+        if (forceLatency)
         {
-            Assert.Equal(100, peers[id].Integer("volume"));
-            Assert.Equal("home", peers[id].Text("group_id"));
-            Assert.Equal(-20, peers[id].GetProperty("profile").Integer("sync_offset_ms"));
+            var conflicting = settings.Clone();
+            conflicting.Options(other.Id).CustomBufferMs = 425;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => controller.StartAsync(receiver, conflicting));
         }
-        Assert.False(peers["c"].TryGetProperty("group_id", out _));
+
+        void CheckStart(FakeConnection attempt)
+        {
+            var start = attempt.Commands.Single(c => c.Command == "start").Parameters;
+            Assert.Equal(forceLatency, start.TryGetProperty("force_latency", out _));
+            Assert.False(start.TryGetProperty("adaptive_latency", out _));
+            Assert.Equal(375, start.Integer("latency_ms"));
+            var peers = start.GetProperty("peers").EnumerateArray().ToDictionary(p => p.Text("receiver_id"));
+            Assert.Equal(3, peers.Count);
+            foreach (var id in new[] { "a", "b" })
+            {
+                Assert.Equal(100, peers[id].Integer("volume"));
+                Assert.Equal("home", peers[id].Text("group_id"));
+                var profile = peers[id].GetProperty("profile");
+                Assert.Equal(-20, profile.Integer("sync_offset_ms"));
+                Assert.Equal(375, profile.Integer("latency_ms"));
+            }
+            Assert.False(peers[other.Id].TryGetProperty("group_id", out _));
+            Assert.Equal(forceLatency ? 375 : 50, peers[other.Id].GetProperty("profile").Integer("latency_ms"));
+        }
     }
     [Fact]
     public async Task MultiRoomPairVolumeUpdatesOnlyBothSpeakersInTheSelectedRoom()

@@ -38,6 +38,13 @@ public sealed record Receiver(string Id, string Name, string Address, int Port =
     private string BaseDetail => Model.Length > 0 ? Model : L.Get("AirFlash receiver");
     public string Detail => IsSoftwareGroup ? (GroupMode == "multi_room" ? (Members.Length > 0 ? L.Format("Multi-room · {0} speakers", Members.Length) : L.Get("Multi-room")) : L.Get("Software stereo · experimental")) : IsGroup ? L.Format("HomePod stereo · {0}/2", Members.Length) : $"{BaseDetail} · {CapabilityDetail}";
     [JsonIgnore] public IEnumerable<Receiver> Peers => GroupMode == "multi_room" ? Members.SelectMany(m => m.IsGroup ? m.Members.Select(p => p with { SyncOffsetMs = m.SyncOffsetMs }) : new[] { m }) : IsGroup ? Members : [this];
+    internal IEnumerable<string> LatencySettingsIds => IsSoftwareGroup ? Members.Select(member => member.Id) : [Id];
+    internal string OptionsIdForPeer(Receiver peer)
+    {
+        if (!IsSoftwareGroup) return Id;
+        if (GroupMode == "multi_room" && peer.StereoId.Length > 0) return $"stereo:{peer.StereoId}";
+        return peer.Id;
+    }
     public string TransportKey => string.Join(";", Peers.OrderBy(p => p.Address, StringComparer.Ordinal).ThenBy(p => p.Port).Select(p => $"{p.Address}:{p.Port}:{(IsGroup && p.IsLeader)}:{p.Channel}:{p.SyncOffsetMs}"));
     public static string PhysicalKey(string identity, string address) => string.IsNullOrWhiteSpace(identity) ? address : ReceiverIdentity.Normalize(identity);
     public static Receiver Offline(string id) => ReceiverIdentity.TryEndpoint(id, out var address, out var port)
