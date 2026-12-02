@@ -212,6 +212,10 @@ impl Health {
     pub fn commands_dropped(&self) -> u64 {
         self.0.lock().unwrap().commands.dropped()
     }
+    #[cfg(test)]
+    pub(crate) fn push_command_for_test(&self, event: crate::events::ParsedEvent) {
+        self.0.lock().unwrap().commands.push(event);
+    }
     fn fail(&self, fault: Fault) {
         let mut state = self.0.lock().unwrap();
         if state.failure.is_none() {
