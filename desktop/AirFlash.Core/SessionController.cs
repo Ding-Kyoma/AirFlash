@@ -1233,7 +1233,6 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             while (true)
             {
                 var item = await EngineEvents.ReadAsync(connection, timeout.Token).ConfigureAwait(false) ?? throw new IOException(L.Get("The audio engine exited."));
-                if (EngineEvents.IsProcessRejection(item)) return item;
                 if (item.Number("version") == 1 && item.Text("session_id") == session) return item;
             }
         }

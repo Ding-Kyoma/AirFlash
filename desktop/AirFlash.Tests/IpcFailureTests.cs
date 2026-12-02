@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Threading.Channels;
+using AirFlash.App.Services;
 using AirFlash.Core;
 using Xunit;
 namespace AirFlash.Tests;
@@ -274,13 +275,72 @@ public sealed class IpcFailureTests
         Assert.True(connection.Disposed);
     }
 
+    [Theory]
+    [InlineData(true, "hello")]
+    [InlineData(true, "list_applications")]
+    [InlineData(false, "hello")]
+    [InlineData(false, "get_receiver_capabilities")]
+    public async Task CatalogReportsProcessRejectionAtEitherCommand(bool application, string rejectedCommand)
+    {
+        var connection = new Connection((session, command) => command == rejectedCommand ? Rejection
+            : JsonSerializer.Serialize(new { version = 1, session_id = session, @event = "hello",
+                capabilities = new[] { "receiver_capabilities", "application_capture" } }));
+        var factory = new Factory(connection);
+        var error = await Assert.ThrowsAsync<EngineFailure>(() => application
+            ? (Task)new ApplicationCatalog(factory).RefreshAsync()
+            : new ReceiverCapabilityCatalog(factory).QueryAsync(Receiver()));
+        Assert.Equal("command_error", error.Notice.Code);
+        Assert.Equal("ipc", error.Notice.Channel);
+        Assert.False(error.Notice.Retryable);
+        Assert.Equal("synthetic command rejection", error.Notice.Message);
+        Assert.True(connection.Disposed);
+        Assert.Equal(rejectedCommand == "hello" ? new[] { "hello" } : new[] { "hello", rejectedCommand }, connection.Commands);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TerminalHelloPreventsPlaybackAndPairing(bool pairing)
+    {
+        var connection = new Connection((_, command) => command == "hello" ? Rejection : null);
+        var factory = new Factory(connection);
+        await using var controller = new SessionController(factory, new Audio(false), timing: Timing, sessionRecords: _ => { });
+        var fault = new TaskCompletionSource<SessionSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += snapshot => { if (snapshot.State == PlaybackState.Error) fault.TrySetResult(snapshot); };
+        if (pairing)
+            await controller.PairAsync(Receiver(), Settings(), (_, _) => throw new InvalidOperationException("Unexpected prompt"));
+        else
+            await controller.StartAsync(Receiver(), Settings());
+        var failed = await fault.Task.WaitAsync(Limit);
+        Assert.Equal("command_error", failed.Diagnostics?.LastFault?.Code);
+        Assert.False(failed.Diagnostics?.LastFault?.Retryable);
+        Assert.Equal("synthetic command rejection", failed.Diagnostics?.LastFault?.Message);
+        Assert.DoesNotContain("pair", connection.Commands);
+        Assert.DoesNotContain("start", connection.Commands);
+        Assert.Equal(1, factory.OpenCount);
+    }
+
+    [Theory]
+    [InlineData(1, "hello", true)]
+    [InlineData(2, "hello", false)]
+    [InlineData(1, "capabilities", false)]
+    public async Task OnlyValidLegacyHelloMayReturnUnknownCapabilities(int version, string kind, bool valid)
+    {
+        var connection = new Connection((_, _) => JsonSerializer.Serialize(new { version, @event = kind }));
+        var catalog = new ReceiverCapabilityCatalog(new Factory(connection));
+        if (valid) Assert.False((await catalog.QueryAsync(Receiver())).Known);
+        else await Assert.ThrowsAsync<IOException>(() => catalog.QueryAsync(Receiver()));
+        Assert.Equal(new[] { "hello" }, connection.Commands);
+        Assert.True(connection.Disposed);
+    }
+
     private sealed class Factory(params Connection[] connections) : IEngineFactory
     {
         private readonly ConcurrentQueue<Connection> _connections = new(connections);
         public int OpenCount;
         public IEngineConnection Open() { Interlocked.Increment(ref OpenCount); return _connections.TryDequeue(out var connection) ? connection : throw new IOException("unexpected retry"); }
     }
-    private sealed class Connection : IEngineConnection
+    private sealed class Connection(Func<string, string, string?>? reply = null) : IEngineConnection
     {
         private readonly Channel<string> _events = Channel.CreateUnbounded<string>();
         public readonly ConcurrentQueue<string> Commands = new();
@@ -290,6 +350,11 @@ public sealed class IpcFailureTests
         public Task SendAsync(string session, string command, object? parameters, CancellationToken cancellation)
         {
             cancellation.ThrowIfCancellationRequested(); Commands.Enqueue(command);
+            if (reply?.Invoke(session, command) is { } response)
+            {
+                Raw(response);
+                return Task.CompletedTask;
+            }
             if (command == "hello")
             {
                 _session = session;
