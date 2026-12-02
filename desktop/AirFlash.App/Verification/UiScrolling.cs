@@ -29,6 +29,7 @@ internal static class UiScrolling
         // Finish receiver initialization before measuring scrolling-only settings changes.
         app.SetPanelVisible(true);
         app.Start(); await app.Startup; await Pump();
+        await VerifyReceiverCardsAsync(app, checks, failures);
         app.SetPanelVisible(false);
         var window = new SettingsWindow(app); window.Show(); await Pump();
         try
@@ -195,6 +196,56 @@ internal static class UiScrolling
         source.RaiseEvent(args);
         args.RoutedEvent = Mouse.MouseWheelEvent;
         source.RaiseEvent(args);
+    }
+
+    private static async Task VerifyReceiverCardsAsync(AppViewModel app, List<string> checks, List<string> failures)
+    {
+        var panel = new ControlPanel(app) { MenuOpen = true };
+        try
+        {
+            panel.ShowPanel();
+            await Pump();
+            var scroll = panel.DeviceScroll;
+            var items = UiSmoke.Descendants(scroll).OfType<ItemsControl>()
+                .Single(control => ReferenceEquals(control.ItemsSource, app.Receivers));
+            var viewport = (ScrollContentPresenter)scroll.Template.FindName("PART_ScrollContentPresenter", scroll);
+            var bar = (ScrollBar)scroll.Template.FindName("PART_VerticalScrollBar", scroll);
+            Border CardAt(int index)
+            {
+                var container = (FrameworkElement)items.ItemContainerGenerator.ContainerFromIndex(index);
+                return UiSmoke.Descendants(container).OfType<Border>().First();
+            }
+
+            var first = CardAt(0);
+            var barLeft = Bounds(bar, scroll).Left;
+            Observe(scroll.ScrollableHeight > 0 && bar.IsVisible && barLeft - Bounds(first, scroll).Right >= 7.5,
+                "receiver cards leave a gutter beside the visible scrollbar", checks, failures);
+            var controls = UiSmoke.Descendants(first).OfType<FrameworkElement>()
+                .Where(element => element.IsVisible && element is Button or Slider).ToArray();
+            Observe(controls.OfType<Button>().Any() && controls.OfType<Slider>().Any()
+                && controls.All(control => control.ActualWidth > 0 && Bounds(control, scroll).Right <= barLeft - 7.5),
+                "receiver playback and volume controls clear the scrollbar", checks, failures);
+            Wheel(first, -120); await Pump();
+            Observe(scroll.VerticalOffset > 0, "the wheel scrolls the receiver cards", checks, failures);
+            scroll.ScrollToBottom(); await Pump();
+            var last = Bounds(CardAt(items.Items.Count - 1), viewport);
+            Observe(last.Top >= -.5 && last.Bottom <= viewport.ActualHeight + .5,
+                "the last receiver card is fully reachable", checks, failures);
+
+            var previousFilter = items.Items.Filter;
+            try
+            {
+                var retained = items.Items[0];
+                items.Items.Filter = item => ReferenceEquals(item, retained);
+                await Pump();
+                var fitting = Bounds(CardAt(0), viewport);
+                Observe(scroll.ScrollableHeight == 0 && !bar.IsVisible
+                    && Math.Abs(fitting.Right - viewport.ActualWidth) <= 1,
+                    "a fitting receiver list releases the scrollbar gutter", checks, failures);
+            }
+            finally { items.Items.Filter = previousFilter; }
+        }
+        finally { panel.ShutdownPanel(); }
     }
 
     private static string Fingerprint(AppSettings settings) => JsonSerializer.Serialize(settings);
