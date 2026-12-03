@@ -158,13 +158,20 @@ public sealed class NowPlayingTests
         await pump.PollAsync(CancellationToken.None);
         now = 400;
         await pump.PollAsync(CancellationToken.None);
+        var clears = 0;
+        pump.SourceCleared += () => clears++;
         source.Value = null;
         now = 1_000;
         Assert.Null(await pump.PollAsync(CancellationToken.None));
         source.Value = new NowPlaying("", "", "", "", true, 0, 0);
         now = 1_400;
         Assert.Null(await pump.PollAsync(CancellationToken.None));
-        Assert.NotNull(pump.LastPublished);
+        Assert.Null(pump.LastPublished);
+        Assert.Equal(1, clears);
+        source.Value = Track();
+        Assert.Null(await pump.PollAsync(default));
+        now += 400;
+        Assert.Equal(source.Value, await pump.PollAsync(default));
     }
 
     [Fact]

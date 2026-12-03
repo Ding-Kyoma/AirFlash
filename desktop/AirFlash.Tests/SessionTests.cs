@@ -405,6 +405,27 @@ public sealed class SessionTests
         Assert.Equal("Song", process.Commands.Single(c => c.Command == "set_now_playing").Parameters.Text("title"));
     }
     [Fact]
+    public async Task ClosingTheMediaSourceKeepsTheDisplayAndForgetsTheTrackForTheNextSession()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(first, second), new FakeAudio(),
+            timing: Fast with { Read = SessionTiming.Default.Read });
+        await controller.PublishNowPlayingAsync(new("Song", "Artist", "", "", true, 10000, 1000));
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => first.Commands.Any(c => c.Command == "set_now_playing"));
+        controller.ClearNowPlaying();
+        await controller.StopAsync();
+        Assert.Single(first.Commands, c => c.Command == "set_now_playing");
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        // This later event can only be processed after the streaming replay finished.
+        second.EmitData(new { @event = "warning", code = "test_marker", channel = "test", message = "Marker" });
+        await Until(() => controller.Snapshot.Diagnostics?.Warnings?.Any(w => w.Code == "test_marker") == true);
+        Assert.DoesNotContain(second.Commands, c => c.Command == "set_now_playing");
+    }
+
+    [Fact]
     public async Task SoundGlowIsOptInAndReceiverRejectionDoesNotFailAudioSession()
     {
         var process = new FakeConnection();

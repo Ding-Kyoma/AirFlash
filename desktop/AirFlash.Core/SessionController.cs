@@ -649,15 +649,43 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         try { await connection.SendAsync(session, "set_gain", new { gain = Gain(_receiver) }, CancellationToken.None).ConfigureAwait(false); }
         catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { log?.Invoke(L.Format("Volume command deferred to the next session: {0}", error.Message)); }
     }
+    public void ClearNowPlaying()
+    {
+        lock (_sync) _nowPlaying = null;
+    }
+
     /// <summary>Forward Now Playing to the engine, which turns it into the
     /// receiver's `SET_PARAMETER` progress and DMAP tag payloads.</summary>
-    public async Task PublishNowPlayingAsync(NowPlaying? now, CancellationToken cancellation = default)
+    public Task PublishNowPlayingAsync(NowPlaying? now, CancellationToken cancellation = default)
     {
-        if (now is null || now.IsEmpty) return;
-        IEngineConnection? connection; string? session;
-        lock (_sync) { _nowPlaying = now; connection = _connection; session = _sessionId; }
-        if (connection is null || session is null) return;
-        if (Snapshot.State is not (PlaybackState.Streaming or PlaybackState.Standby)) return;
+        if (now is null || now.IsEmpty)
+        {
+            ClearNowPlaying();
+            return Task.CompletedTask;
+        }
+        IEngineConnection? connection;
+        string? session;
+        lock (_sync)
+        {
+            _nowPlaying = now;
+            connection = _connection;
+            session = _sessionId;
+        }
+        return connection is null || session is null ? Task.CompletedTask
+            : SendCurrentNowPlayingAsync(connection, session, now, cancellation);
+    }
+
+    private async Task SendCurrentNowPlayingAsync(IEngineConnection connection, string session,
+        NowPlaying? sample, CancellationToken cancellation)
+    {
+        NowPlaying now;
+        lock (_sync)
+        {
+            if (!ReferenceEquals(connection, _connection) || session != _sessionId ||
+                _snapshot.State is not (PlaybackState.Streaming or PlaybackState.Standby) ||
+                _nowPlaying is not { } current || sample is not null && !ReferenceEquals(sample, current)) return;
+            now = current;
+        }
         try
         {
             await connection.SendAsync(session, "set_now_playing", new
@@ -949,7 +977,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             await ApplyLocalMuteAsync().ConfigureAwait(false);
                             log?.Invoke($"Streaming started: {receiver.Id}; target latency {_adaptiveBase} ms; reconnect attempts {attempts}");
                             Publish(epoch, PlaybackState.Streaming);
-                            await PublishNowPlayingAsync(_nowPlaying, cancellation).ConfigureAwait(false);
+                            await SendCurrentNowPlayingAsync(connection, session, null, cancellation).ConfigureAwait(false);
                         }
                         else if (kind == "standby")
                         {
