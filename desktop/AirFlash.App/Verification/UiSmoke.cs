@@ -563,6 +563,27 @@ internal static class UiSmoke
             Check(app.Snapshot.Diagnostics?.CounterDeltaHistory?.Single().Counters?["padded_frames"] == 353UL
                 && copied!.Contains("padded_frames", StringComparison.Ordinal),
                 "Live Monitor bindings and copied diagnostics contain the received counter change", checks);
+
+            void Transport(string host, int requests) => factory.EmitEvent!(new
+            {
+                @event = "transport_metrics",
+                members = new[] { new { host, media = new { retransmit_requests = requests } } }
+            });
+            Transport("synthetic-a", 0);
+            Transport("synthetic-a", 1);
+            Transport("synthetic-b", 0);
+            await Until(() => app.Snapshot.Diagnostics?.Transport?.Members.SingleOrDefault()?.Host == "synthetic-b");
+            copied = null;
+            Invoke(copy);
+            await Until(() => copied is not null);
+            using var json = JsonDocument.Parse(copied![(copied!.IndexOf("\n{", StringComparison.Ordinal) + 1)..]);
+            var summary = json.RootElement;
+            var interval = summary.GetProperty("counter_delta_history").EnumerateArray()
+                .Single(entry => entry.Text("source") == "transport_metrics");
+            var number = interval.GetProperty("members")[0].GetProperty("member").GetRawText();
+            Check(summary.GetProperty("counter_history_members").GetProperty(number).GetString() == "synthetic-a"
+                && summary.GetProperty("transport").GetProperty("members")[0].Text("host") == "synthetic-b",
+                "Copied history identifies a receiver that has left the current transport", checks);
         }
         finally { window.Close(); }
     }

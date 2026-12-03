@@ -62,7 +62,7 @@ public sealed record PlaybackDiagnostics(long ReconnectCount = 0, EngineNotice? 
 {
     public IReadOnlyList<PlaybackCounterDelta>? CounterDeltaHistory { get; init; }
 
-    // Build the key only when diagnostics are copied. An observation survives
+    // Build the key when diagnostics are serialized. An observation survives
     // its receiver leaving, and its host expires with the last retained delta.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<long, string>? CounterHistoryMembers
