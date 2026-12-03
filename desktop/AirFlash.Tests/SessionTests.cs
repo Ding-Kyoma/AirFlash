@@ -285,19 +285,164 @@ public sealed class SessionTests
     {
         var process = new FakeConnection();
         var factory = new FakeFactory(process);
-        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast with { Read = TimeSpan.FromSeconds(10) });
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast with { Read = TimeSpan.FromSeconds(10) }, sessionRecords: _ => { });
         await controller.StartAsync(Pod(), Settings());
         await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
         var export = DiagnosticExport.SnapshotAsync(controller);
         await Until(() => process.Commands.Any(c => c.Command == "diag_summary"));
         process.EmitData(new { @event = "capture_metrics", metrics = new { underrun_packets = 7 } });
-        process.EmitData(new { @event = "diag_summary", session = new { packets = 1234 } });
+        process.EmitData(new { @event = "diag_summary", id = process.DiagnosticIds.Single(), session = new { session_epoch = 1, packets = 1234 } });
         var result = await export.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1234, result!.Value.GetProperty("session").Integer("packets"));
         Assert.Equal(1, factory.OpenCount);
         Assert.Equal(7, controller.Snapshot.Metrics!.Underruns);
         Assert.Equal(PlaybackState.Streaming, controller.Snapshot.State);
     }
+    [Fact]
+    public async Task DiagnosticRepliesAfterCancellationCannotCompleteANewerRequestOrPopulateItsCache()
+    {
+        var process = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(),
+            timing: Fast with { Read = TimeSpan.FromSeconds(10) }, sessionRecords: _ => { });
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        using var cancelled = new CancellationTokenSource();
+        var first = controller.DiagnosticSnapshotAsync(cancelled.Token);
+        await Until(() => process.DiagnosticIds.Count == 1);
+        cancelled.Cancel();
+        Assert.Null(await first.WaitAsync(TimeSpan.FromSeconds(2)));
+        var second = controller.DiagnosticSnapshotAsync();
+        await Until(() => process.DiagnosticIds.Count == 2);
+        var ids = process.DiagnosticIds.ToArray();
+        process.EmitData(new { @event = "diag_summary", id = ids[0], session = new { session_epoch = 1, marker = "late" } });
+        process.EmitData(new { @event = "diag_summary", session = new { session_epoch = 1, marker = "unsolicited" } });
+        process.Emit("capture_metrics", metrics: new { underrun_packets = 7 });
+        await Until(() => controller.Snapshot.Metrics?.Underruns == 7);
+        Assert.False(second.IsCompleted);
+        process.EmitData(new { @event = "diag_summary", id = ids[1], session = new { session_epoch = 1, marker = "accepted" } });
+        var result = await second.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal("accepted", result!.Value.GetProperty("session").Text("marker"));
+        await controller.StopAsync();
+        Assert.Equal(result.Value.GetRawText(), (await controller.DiagnosticSnapshotAsync())!.Value.GetRawText());
+    }
+
+    [Fact]
+    public async Task ReconnectingToAnEngineWithTheSameEpochCannotReuseTheOldSummary()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var settings = Settings();
+        settings.ForceReconnect = true;
+        await using var controller = new SessionController(new FakeFactory(first, second), new FakeAudio(),
+            timing: Fast with { Read = TimeSpan.FromSeconds(10) }, sessionRecords: _ => { });
+        await controller.StartAsync(Pod(), settings);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var previous = controller.DiagnosticSnapshotAsync();
+        await Until(() => first.DiagnosticIds.Count == 1);
+        first.EmitData(new { @event = "diag_summary", id = first.DiagnosticIds.Single(), session = new { session_epoch = 1, marker = "first" } });
+        Assert.Equal("first", (await previous)!.Value.GetProperty("session").Text("marker"));
+
+        first.EmitData(new { @event = "error", code = "timeline_expired", retryable = true });
+        await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var current = controller.DiagnosticSnapshotAsync();
+        await Until(() => second.DiagnosticIds.Count == 1);
+        second.EmitData(new { @event = "diag_summary", id = first.DiagnosticIds.Single(), session = new { session_epoch = 1, marker = "stale" } });
+        second.Emit("capture_metrics", metrics: new { underrun_packets = 5 });
+        await Until(() => controller.Snapshot.Metrics?.Underruns == 5);
+        Assert.False(current.IsCompleted);
+        await controller.StopAsync();
+        Assert.Null(await current.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Null(await controller.DiagnosticSnapshotAsync());
+    }
+
+    [Fact]
+    public async Task EngineWithoutDiagnosticCapabilityReceivesNoSummaryCommand()
+    {
+        var process = new FakeConnection { SupportsDiagnostics = false };
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(),
+            timing: Fast, sessionRecords: _ => { });
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Null(await controller.DiagnosticSnapshotAsync().WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Empty(process.DiagnosticIds);
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("missing", false)]
+    [InlineData("null", false)]
+    [InlineData("text", false)]
+    [InlineData("zero", false)]
+    [InlineData("older", false)]
+    [InlineData("newer", false)]
+    public async Task DiagnosticRepliesMustMatchTheObservedTransportEpoch(string? invalidEpoch, bool legacy)
+    {
+        var process = new FakeConnection { SupportsAdaptiveLead = false };
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(),
+            timing: Fast with { Read = TimeSpan.FromSeconds(10) }, sessionRecords: _ => { });
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        if (!legacy)
+        {
+            process.EmitData(new { @event = "transport_metrics", session_epoch = 2 });
+            await Until(() => controller.Snapshot.Diagnostics?.Transport?.SessionEpoch == 2);
+        }
+        var export = controller.DiagnosticSnapshotAsync();
+        await Until(() => process.DiagnosticIds.Count == 1);
+        object summary = invalidEpoch switch
+        {
+            "null" => new { session_epoch = (int?)null },
+            "text" => new { session_epoch = "2" },
+            "zero" => new { session_epoch = 0 },
+            "older" => new { session_epoch = 1 },
+            "newer" => new { session_epoch = 3 },
+            _ => new { packets = 1 }
+        };
+        process.EmitData(new { @event = "diag_summary", id = process.DiagnosticIds.Single(), session = summary });
+        var reply = await export.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(legacy, reply.HasValue);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiagnosticReplyBeforeSendFinishesIsNeverCachedAfterFailureOrStandby(bool sendFails)
+    {
+        var process = new FakeConnection();
+        var sendEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.BeforeSend = async (cmd, cancellation) =>
+        {
+            if (cmd.Command != "diag_summary") return;
+            process.EmitData(new { @event = "diag_summary", id = process.DiagnosticIds.Single(), session = new { session_epoch = 1 } });
+            process.Emit("capture_metrics", metrics: new { underrun_packets = 11 });
+            sendEntered.TrySetResult();
+            await release.Task.WaitAsync(cancellation);
+            if (sendFails) throw new IOException("Synthetic command write failure");
+        };
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(),
+            timing: Fast with { Read = TimeSpan.FromSeconds(10) }, sessionRecords: _ => { });
+        try
+        {
+            await controller.StartAsync(Pod(), Settings());
+            await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            var export = controller.DiagnosticSnapshotAsync();
+            await sendEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Until(() => controller.Snapshot.Metrics?.Underruns == 11);
+            if (!sendFails)
+            {
+                process.Emit("standby");
+                await Until(() => controller.Snapshot.State == PlaybackState.Standby);
+            }
+            release.TrySetResult();
+            Assert.Null(await export.WaitAsync(TimeSpan.FromSeconds(2)));
+            await controller.StopAsync();
+            Assert.Null(await controller.DiagnosticSnapshotAsync());
+        }
+        finally { release.TrySetResult(); }
+    }
+
     [Fact]
     public async Task AdaptiveConfirmationTimeoutRebuildsAtTheRequestedTargetWithoutSavingSettings()
     {
@@ -1894,7 +2039,7 @@ public sealed class SessionTests
         public IEngineConnection Open() { Interlocked.Increment(ref OpenCount); return _processes.TryDequeue(out var p) ? p : throw new IOException("unexpected engine spawn"); }
     }
     private sealed record EngineCommand(string Session, string CommandName, JsonElement Parameters) { public string Command => CommandName; }
-    private sealed class FakeConnection(bool autoReady = true) : IEngineConnection
+    private sealed class FakeConnection(bool autoReady = true) : ICorrelatedEngineConnection
     {
         private readonly Channel<JsonElement> _events = Channel.CreateUnbounded<JsonElement>();
         public ConcurrentQueue<EngineCommand> Commands { get; } = new();
@@ -1913,6 +2058,7 @@ public sealed class SessionTests
         public bool SupportsForcedLatency { get; init; } = true;
         public bool SupportsSoundGlow { get; init; } = true;
         public bool SupportsAdaptiveLead { get; init; } = true;
+        public bool SupportsDiagnostics { get; init; } = true;
         public bool SupportsInitialVolume { get; init; } = true;
         public bool SupportsOwnershipGuard { get; init; } = true;
         private int _latencyBase;
@@ -1936,7 +2082,13 @@ public sealed class SessionTests
                 case "set_gain": GainEntered?.TrySetResult(); if (GainGate is not null) await GainGate.Task.WaitAsync(cancellation); break;
             }
         }
-        public void EmitHello() => EmitData(new { @event = "hello", capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture" }.Where(c => SupportsOwnershipGuard || c != "receiver_ownership_guard").Concat(ReceiverCapabilityResponse is null ? [] : new[] { "receiver_capabilities" }).Concat(SupportsSoundGlow ? ["sound_glow_test", "player_artwork"] : Array.Empty<string>()).Concat(SupportsForcedLatency ? ["forced_latency"] : Array.Empty<string>()).Concat(SupportsAdaptiveLead ? ["adaptive_lead_v2"] : Array.Empty<string>()).Concat(SupportsInitialVolume ? ["initial_volume"] : Array.Empty<string>()).ToArray() });
+        public ConcurrentQueue<string> DiagnosticIds { get; } = new();
+        public Task SendCorrelatedAsync(string requestId, string session, string command, object? parameters, CancellationToken cancellation)
+        {
+            if (command == "diag_summary") DiagnosticIds.Enqueue(requestId);
+            return SendAsync(session, command, parameters, cancellation);
+        }
+        public void EmitHello() => EmitData(new { @event = "hello", capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture", "diagnostics" }.Where(c => (SupportsOwnershipGuard || c != "receiver_ownership_guard") && (SupportsDiagnostics || c != "diagnostics")).Concat(ReceiverCapabilityResponse is null ? [] : new[] { "receiver_capabilities" }).Concat(SupportsSoundGlow ? ["sound_glow_test", "player_artwork"] : Array.Empty<string>()).Concat(SupportsForcedLatency ? ["forced_latency"] : Array.Empty<string>()).Concat(SupportsAdaptiveLead ? ["adaptive_lead_v2"] : Array.Empty<string>()).Concat(SupportsInitialVolume ? ["initial_volume"] : Array.Empty<string>()).ToArray() });
         public void ConfirmLead(int extra)
         {
             var command = Commands.Last(c => c.Command == "set_lead");
