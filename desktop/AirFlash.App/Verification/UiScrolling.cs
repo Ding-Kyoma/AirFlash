@@ -217,6 +217,9 @@ internal static class UiScrolling
             }
 
             var first = CardAt(0);
+            // Keep two cards in view even when the runner has a tall work area.
+            scroll.Height = Math.Ceiling(first.ActualHeight * 2);
+            await Pump();
             var barLeft = Bounds(bar, scroll).Left;
             Observe(scroll.ScrollableHeight > 0 && bar.IsVisible && barLeft - Bounds(first, scroll).Right >= 7.5,
                 "receiver cards leave a gutter beside the visible scrollbar", checks, failures);
