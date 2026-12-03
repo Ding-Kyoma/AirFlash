@@ -2987,9 +2987,9 @@ fn send_packets(
     );
     let path = (!options.report_session_id.is_empty()).then(crate::telemetry::summary_path);
     emit_session_summary(&summary, path.as_deref(), emit);
+    drop(metadata_worker);
     drop(glow_worker);
     drop(volume_workers);
-    drop(metadata_worker);
     for m in members.iter_mut() {
         m.close();
     }
@@ -5969,6 +5969,107 @@ mod tests {
         options.group_mode = group_mode.into();
         options.report_session_id = report_id.into();
         options
+    }
+
+    #[test]
+    fn playback_joins_pending_metadata_before_closing_its_receiver() {
+        // IPC metadata is process-wide. Run the actual media loop in its own
+        // test process so its track cannot reach another parallel loopback test.
+        const CHILD: &str = "AIRFLASH_TEST_PENDING_METADATA";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::playback_joins_pending_metadata_before_closing_its_receiver",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let (mut member, _media, initial_server) = local_member();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connection =
+            Connection::connect(listener.local_addr().unwrap(), Cancellation::default()).unwrap();
+        member.conn = std::sync::Arc::new(std::sync::Mutex::new(connection));
+        initial_server.join().unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let cancel = Cancellation::default();
+        let stop = cancel.clone();
+        let server = thread::spawn(move || {
+            let mut receiver = Connection::from_stream(socket, Cancellation::default()).unwrap();
+            let mut progress = None;
+            loop {
+                let request = receiver
+                    .read_for(Duration::from_secs(3), None)
+                    .unwrap()
+                    .expect("next control request");
+                let sequence = &request.headers["cseq"];
+                if request.body.starts_with(b"progress: ") {
+                    // Stop while the worker holds the shared connection awaiting this reply.
+                    progress = Some(sequence.clone());
+                    stop.cancel();
+                    continue;
+                }
+                if progress.is_some() {
+                    assert_ne!(
+                        request.method(),
+                        Some("SET_PARAMETER"),
+                        "metadata after stop"
+                    );
+                }
+                if request.method() == Some("TEARDOWN")
+                    && let Some(pending) = &progress
+                {
+                    receiver
+                        .write(
+                            format!(
+                                "RTSP/1.0 200 OK\r\nCSeq: {pending}\r\nContent-Length: 0\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .unwrap();
+                }
+                let reply =
+                    format!("RTSP/1.0 200 OK\r\nCSeq: {sequence}\r\nContent-Length: 0\r\n\r\n");
+                receiver.write(reply.as_bytes()).unwrap();
+                if request.method() == Some("TEARDOWN") {
+                    assert!(progress.is_some());
+                    break;
+                }
+            }
+        });
+        crate::metadata::global().set(
+            1,
+            crate::metadata::NowPlaying {
+                title: "Synthetic track".into(),
+                ..Default::default()
+            },
+        );
+        let options = summary_options("", "single", 3000);
+        let gain = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
+        let mut members = [member];
+        let _ = send_packets(
+            &options,
+            &cancel,
+            &gain,
+            crate::volume::Control::default(),
+            None,
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            None,
+            &mut preemption::TakeoverCounters::default(),
+            &[],
+            None,
+            &|_| {},
+        );
+        server.join().unwrap();
+        assert!(members[0].closed);
     }
 
     fn summary_events(events: &std::sync::Arc<std::sync::Mutex<Vec<Json>>>) -> Vec<Json> {
