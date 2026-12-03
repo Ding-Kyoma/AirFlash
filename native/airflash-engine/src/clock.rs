@@ -327,6 +327,20 @@ fn subscription_index(kind: u8) -> Option<usize> {
     [0, 9, 11].iter().position(|value| *value == kind)
 }
 impl PeerState {
+    fn record_announce_dataset(&mut self, data: &[u8], own_id: u64) {
+        if let Some(dataset) = parse_announce(data) {
+            self.bmca = Some(dataset);
+            self.better_master =
+                dataset.compare(&BmcaDataset::local(own_id)) == std::cmp::Ordering::Less;
+        }
+    }
+
+    fn announce_probe_due(&self, now: Instant) -> bool {
+        self.bmca.is_none()
+            && self.bmca_probes < BMCA_PROBE_ATTEMPTS
+            && self.next_probe.is_none_or(|at| now >= at)
+    }
+
     fn reject(&mut self, reason: &'static str) {
         self.packets.rejected += 1;
         self.packets.last_rejection = Some(reason);
@@ -692,13 +706,7 @@ fn followed_packet(s: &mut PeerState, data: &[u8], local_ns: u64, now: Instant, 
                 ..Default::default()
             };
         }
-        // Record the grandfather dataset so a better master is visible in the
-        // snapshot even though the role itself is not switched here.
-        if let Some(dataset) = parse_announce(data) {
-            s.bmca = Some(dataset);
-            s.better_master =
-                dataset.compare(&BmcaDataset::local(own_id)) == std::cmp::Ordering::Less;
-        }
+        s.record_announce_dataset(data, own_id);
     }
     if s.source_id != Some(source) || s.source_port != Some(source_port) {
         s.reject("source_identity");
@@ -1270,13 +1278,8 @@ fn ptp_loop(
                         "announce",
                     );
                 }
-                // BMCA runs once, before RECORD: ask the receiver to announce so we
-                // can compare priority1, with a bounded number of probes. A peer
-                // that never announces simply leaves us as master.
-                if s.bmca.is_none()
-                    && s.bmca_probes < BMCA_PROBE_ATTEMPTS
-                    && s.next_probe.is_none_or(|at| now >= at)
-                {
+                // Request an Announce until the dataset arrives or the probe budget runs out.
+                if s.announce_probe_due(now) {
                     let probe = subscription(clock_id, None, seq, 11);
                     if send_ptp(general, &probe, (*peer, 320).into(), s, "subscribe") {
                         s.bmca_probes += 1;
@@ -1349,6 +1352,9 @@ fn ptp_loop(
                 }
                 if kind == 11 {
                     note_announce_identity(s, &buf[..n], received_at);
+                    if !s.follow {
+                        s.record_announce_dataset(&buf[..n], clock_id);
+                    }
                 }
                 if s.follow && [0, 8, 9, 11, 12].contains(&kind) {
                     followed_packet(s, &buf[..n], local_received, received_at, clock_id);
