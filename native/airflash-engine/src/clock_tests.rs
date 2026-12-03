@@ -344,6 +344,53 @@ fn loop_retries_dropped_subscription_and_answers_pdelay_while_following() {
 }
 
 #[test]
+fn loop_accepts_a_receivers_independently_numbered_grant() {
+    let (peer, _remote_event, remote_general) = crate::test_net::ptp_receiver_sockets();
+    remote_general
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let event = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let general = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = general.local_addr().unwrap();
+    let timer =
+        PtpMaster::from_sockets(vec![peer], vec![peer], Clock::new(), event, general).unwrap();
+    timer.activate(peer, "127.0.0.1".parse().unwrap());
+    remote_general.send_to(&announce(8, 1, 0), local).unwrap();
+    let mut request = [0; 128];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "expected a Sync subscription");
+        let (size, _) = remote_general.recv_from(&mut request).unwrap();
+        if size == 54 && request[44..49] == [0, 4, 0, 6, 0] {
+            break;
+        }
+    }
+    let mut grant = header(12, 56, 8, 0x4321, 0x0408, 0);
+    assert_ne!(request[30..32], grant[30..32]);
+    grant[34..44].copy_from_slice(&request[20..30]);
+    grant[44..].copy_from_slice(&[0, 5, 0, 8, 0, 0xfd, 0, 0, 0, 30, 0, 1]);
+    remote_general.send_to(&grant, local).unwrap();
+    // Receipt and lease application happen under the same peer-state mutex.
+    loop {
+        let snapshot = timer.snapshots().remove(0);
+        if snapshot.packets.received_by_type[12] > 0 {
+            assert_eq!(
+                snapshot.received_grants, 1,
+                "the requested Sync lease should be adopted"
+            );
+            assert_eq!(snapshot.active_subscriptions, 1);
+            assert!(!snapshot.ready);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected the receiver's Signaling packet"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
 fn localhost_follower_locks_after_receiver_drops_the_first_subscription() {
     let (peer, remote_event, remote_general) = crate::test_net::ptp_receiver_sockets();
     remote_event.set_nonblocking(true).unwrap();
