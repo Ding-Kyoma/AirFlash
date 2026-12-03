@@ -1773,7 +1773,7 @@ fn run_live(
             if !standby.should_resume(live.last_audio(), at) {
                 live.discard_stale();
                 if Instant::now() >= next_metrics {
-                    emit(json!({"event":"capture_metrics","metrics":live.metrics()}));
+                    emit(json!({"event":"capture_metrics","metrics":live.capture_metrics_report()}));
                     next_metrics = Instant::now() + Duration::from_secs(1);
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -2273,7 +2273,7 @@ fn send_packets(
     if let Some(reason) = reset_before {
         telemetry.record_timeline_reset(reason);
     }
-    let mut capture_baseline: Option<crate::live::Metrics> = None;
+    let mut capture_baseline: Option<crate::live::CaptureMetricsReport> = None;
     for member in members.iter_mut() {
         member.start_feedback(start)?;
     }
@@ -3358,11 +3358,13 @@ fn emit_capture_warnings(source: &crate::live::Loopback, emit: &impl Fn(Json)) {
 
 fn capture_metrics_report(
     source: &crate::live::Loopback,
-    baseline: &mut Option<crate::live::Metrics>,
+    baseline: &mut Option<crate::live::CaptureMetricsReport>,
     telemetry: &mut crate::telemetry::SessionTelemetry,
 ) -> Json {
-    let metrics = source.metrics();
+    let snapshot = source.capture_metrics_report();
+    let metrics = &snapshot.metrics;
     if let Some(previous) = baseline {
+        let previous = &previous.metrics;
         telemetry.input_drops += metrics
             .dropped_frames
             .saturating_sub(previous.dropped_frames);
@@ -3394,8 +3396,8 @@ fn capture_metrics_report(
             }
         }
     }
-    let report = json!({"event":"capture_metrics","metrics":metrics});
-    *baseline = Some(metrics);
+    let report = json!({"event":"capture_metrics","metrics":snapshot});
+    *baseline = Some(snapshot);
     report
 }
 
