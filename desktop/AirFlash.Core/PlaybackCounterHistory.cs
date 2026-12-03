@@ -10,6 +10,8 @@ internal sealed class PlaybackCounterHistory
     private long? _sessionEpoch;
     private StreamMetrics? _capture;
     private TransportMetrics? _transport;
+    private long _nextMemberId;
+    internal TransportMetrics? LatestTransport => _transport;
 
     internal void Begin(int attempt, long? sessionEpoch)
     {
@@ -47,33 +49,49 @@ internal sealed class PlaybackCounterHistory
             else if (reportedEpoch != _sessionEpoch) Begin(_attempt, reportedEpoch);
         }
         var previous = _transport;
-        _transport = current;
+        _transport = IdentifyMembers(current, previous);
         if (previous is null) return null;
 
         Dictionary<string, ulong>? counters = null;
         Add(ref counters, "sender_late_recoveries", Unsigned(previous.SenderLateRecoveries), Unsigned(current.SenderLateRecoveries));
         Add(ref counters, "skipped_packets", Unsigned(previous.SkippedPackets), Unsigned(current.SkippedPackets));
-        var members = MemberChanges(previous.Members, current.Members);
+        var members = MemberChanges(previous.Members, _transport.Members);
         return counters is null && members is null ? null
             : Append(new(receivedAt, _attempt, _sessionEpoch, "transport_metrics", counters, members));
+    }
+
+    private TransportMetrics IdentifyMembers(TransportMetrics current, TransportMetrics? previous)
+    {
+        if (current.Members.Count is 0 or > MemberCapacity) return current;
+        var previousIds = previous is { Members.Count: <= MemberCapacity }
+            ? previous.Members.Where(member => member.HistoryMemberId.HasValue)
+                .ToDictionary(member => member.Host, member => member.HistoryMemberId, StringComparer.Ordinal)
+            : null;
+        var byHost = current.Members.ToLookup(member => member.Host, StringComparer.Ordinal);
+        var members = new MemberTransportMetrics[current.Members.Count];
+        for (var i = 0; i < members.Length; i++)
+        {
+            var member = current.Members[i];
+            members[i] = member;
+            if (member.Host is "" or "—" || byHost[member.Host].Count() != 1) continue;
+            // Numbers are never reused in this playback. A host returning after
+            // an absence starts a fresh observation with a new baseline.
+            var number = previousIds?.GetValueOrDefault(member.Host) ?? ++_nextMemberId;
+            members[i] = member with { HistoryMemberId = number };
+        }
+        return current with { Members = members };
     }
 
     private static List<MemberCounterDelta>? MemberChanges(IReadOnlyList<MemberTransportMetrics> previous,
         IReadOnlyList<MemberTransportMetrics> current)
     {
-        // An oversized or ambiguous group cannot be attributed safely to stable member positions.
-        if (current.Count == 0 || previous.Count == 0 || current.Count > MemberCapacity || previous.Count > MemberCapacity)
-            return null;
-        var currentHosts = current.ToLookup(item => item.Host, StringComparer.Ordinal);
-        var previousHosts = previous.ToLookup(item => item.Host, StringComparer.Ordinal);
+        if (current.Count is 0 or > MemberCapacity || previous.Count is 0 or > MemberCapacity) return null;
+        var measured = previous.Where(member => member.HistoryMemberId.HasValue)
+            .ToDictionary(member => member.HistoryMemberId!.Value);
         List<MemberCounterDelta>? members = null;
-        for (var index = 0; index < current.Count; index++)
+        foreach (var member in current)
         {
-            var member = current[index];
-            if (member.Host is "" or "—" || currentHosts[member.Host].Count() != 1) continue;
-            var matches = previousHosts[member.Host];
-            if (matches.Count() != 1) continue;
-            var before = matches.First();
+            if (member.HistoryMemberId is not { } number || !measured.TryGetValue(number, out var before)) continue;
             Dictionary<string, ulong>? changes = null;
             Add(ref changes, "retransmit_requests", Unsigned(before.RetransmitRequests), Unsigned(member.RetransmitRequests));
             Add(ref changes, "retransmits_sent", Unsigned(before.RetransmitsSent), Unsigned(member.RetransmitsSent));
@@ -82,7 +100,7 @@ internal sealed class PlaybackCounterHistory
             Add(ref changes, "retransmit_queue_drops", Unsigned(before.RetransmitQueueDrops), Unsigned(member.RetransmitQueueDrops));
             Add(ref changes, "media_send_errors", Unsigned(before.SendErrors), Unsigned(member.SendErrors));
             Add(ref changes, "sync_send_errors", Unsigned(before.SyncErrors), Unsigned(member.SyncErrors));
-            if (changes is not null) (members ??= []).Add(new(index + 1, changes));
+            if (changes is not null) (members ??= []).Add(new(number, changes));
         }
         return members;
     }

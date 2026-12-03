@@ -1043,7 +1043,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             lock (_sync)
                             {
                                 if (epoch != _generation) continue;
-                                _diagnostics = _diagnostics with { Transport = metrics, CounterDeltaHistory = history ?? _diagnostics.CounterDeltaHistory };
+                                _diagnostics = _diagnostics with { Transport = counterHistory.LatestTransport ?? metrics, CounterDeltaHistory = history ?? _diagnostics.CounterDeltaHistory };
                             }
                             // One health line per minute in every latency mode; the
                             // adaptive ladder keeps its own line below.

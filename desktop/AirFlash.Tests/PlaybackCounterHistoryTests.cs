@@ -41,12 +41,35 @@ public sealed class PlaybackCounterHistoryTests
         Assert.Equal(1UL, Assert.Single(delta.Counters!).Value);
         Assert.Equal("sender_late_recoveries", Assert.Single(delta.Counters!).Key);
         var member = Assert.Single(delta.Members!);
-        Assert.Equal(2, member.Member);
+        Assert.Equal(1L, member.Member);
         Assert.Equal(2UL, member.Counters["retransmit_requests"]);
         Assert.Equal(2UL, member.Counters["retransmits_sent"]);
         Assert.DoesNotContain("synthetic-", JsonSerializer.Serialize(delta));
         Assert.Null(history.ObserveTransport(Receipt, Transport(7, 3, 3, Member("synthetic-a", 20), Member("synthetic-a", 30))));
         Assert.Null(history.ObserveTransport(Receipt, Transport(7, 3, 3, Member("synthetic-a", 40))));
+    }
+
+    [Fact]
+    public void RecordedMemberKeepsItsNumberWhenReportsChangeOrder()
+    {
+        var history = new PlaybackCounterHistory();
+        history.Begin(1, 7);
+        history.ObserveTransport(Receipt, Transport(7, 0, 0, Member("synthetic-a", 0), Member("synthetic-b", 0)));
+        var first = Assert.Single(history.ObserveTransport(Receipt, Transport(7, 0, 0, Member("synthetic-a", 1), Member("synthetic-b", 0)))!);
+        var both = history.ObserveTransport(Receipt, Transport(7, 0, 0, Member("synthetic-b", 1), Member("synthetic-a", 1)))!;
+        var a = Assert.Single(first.Members!).Member;
+        var b = Assert.Single(both[1].Members!).Member;
+        Assert.NotEqual(a, b);
+        var latest = history.LatestTransport!.Members;
+        Assert.Equal(b, latest.Single(m => m.Host == "synthetic-b").HistoryMemberId);
+        Assert.Equal(a, latest.Single(m => m.Host == "synthetic-a").HistoryMemberId);
+        Assert.DoesNotContain("synthetic-", JsonSerializer.Serialize(both));
+
+        // Disappearance breaks continuity. Its old number cannot name another host.
+        history.ObserveTransport(Receipt, Transport(7, 0, 0, Member("synthetic-b", 1)));
+        Assert.Null(history.ObserveTransport(Receipt, Transport(7, 0, 0, Member("synthetic-a", 9))));
+        Assert.NotEqual(a, Assert.Single(history.LatestTransport!.Members).HistoryMemberId);
+
     }
 
     [Fact]
