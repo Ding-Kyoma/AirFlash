@@ -73,6 +73,26 @@ public sealed class PlaybackCounterHistoryTests
     }
 
     [Fact]
+    public void CopiedDiagnosticsKeepMemberKeysUntilTheirLastDeltaIsEvicted()
+    {
+        var history = new PlaybackCounterHistory();
+        history.Begin(1, 7);
+        history.ObserveTransport(Receipt, Transport(7, 0, 0, Member("synthetic-a", 0)));
+        var retained = history.ObserveTransport(Receipt, Transport(7, 0, 0, Member("synthetic-a", 1)))!;
+        history.ObserveTransport(Receipt, Transport(7, 0, 0, Member("synthetic-b", 3)));
+        var diagnostics = new PlaybackDiagnostics(Transport: history.LatestTransport) { CounterDeltaHistory = retained };
+        var copied = JsonSerializer.SerializeToElement(diagnostics, AppSettings.JsonOptions);
+        Assert.Equal("synthetic-a", copied.GetProperty("counter_history_members").GetProperty("1").GetString());
+        Assert.DoesNotContain("synthetic-a", copied.GetProperty("counter_delta_history").GetRawText());
+
+        history.ObserveCapture(Receipt, new(Underruns: 0));
+        for (var index = 1; index <= PlaybackCounterHistory.Capacity; index++)
+            retained = history.ObserveCapture(Receipt, new(Underruns: index))!;
+        copied = JsonSerializer.SerializeToElement(diagnostics with { CounterDeltaHistory = retained }, AppSettings.JsonOptions);
+        Assert.False(copied.TryGetProperty("counter_history_members", out _));
+    }
+
+    [Fact]
     public void OversizedGroupsRetainSessionChangesWithoutAttributingMemberDeltas()
     {
         var history = new PlaybackCounterHistory();

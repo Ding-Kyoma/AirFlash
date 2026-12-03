@@ -100,7 +100,7 @@ internal sealed class PlaybackCounterHistory
             Add(ref changes, "retransmit_queue_drops", Unsigned(before.RetransmitQueueDrops), Unsigned(member.RetransmitQueueDrops));
             Add(ref changes, "media_send_errors", Unsigned(before.SendErrors), Unsigned(member.SendErrors));
             Add(ref changes, "sync_send_errors", Unsigned(before.SyncErrors), Unsigned(member.SyncErrors));
-            if (changes is not null) (members ??= []).Add(new(number, changes));
+            if (changes is not null) (members ??= []).Add(new(number, changes) { ObservedHost = member.Host });
         }
         return members;
     }

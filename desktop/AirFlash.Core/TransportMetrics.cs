@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 namespace AirFlash.Core;
 
 public sealed record MemberTransportMetrics(string Host, long? PacketsSent, long? SendErrors, long? SyncErrors,
@@ -60,9 +61,28 @@ public sealed record PlaybackDiagnostics(long ReconnectCount = 0, EngineNotice? 
     IReadOnlyList<JsonElement>? Negotiated = null, JsonElement? ClockStatus = null, JsonElement? SchedulerStatus = null)
 {
     public IReadOnlyList<PlaybackCounterDelta>? CounterDeltaHistory { get; init; }
+
+    // Build the key only when diagnostics are copied. An observation survives
+    // its receiver leaving, and its host expires with the last retained delta.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<long, string>? CounterHistoryMembers
+    {
+        get
+        {
+            Dictionary<long, string>? hosts = null;
+            foreach (var interval in CounterDeltaHistory ?? [])
+                foreach (var member in interval.Members ?? [])
+                    if (member.ObservedHost is { } host)
+                        (hosts ??= [])[member.Member] = host;
+            return hosts;
+        }
+    }
 }
 
 public sealed record PlaybackCounterDelta(DateTimeOffset ReceivedAt, int Attempt, long? SessionEpoch,
     string Source, IReadOnlyDictionary<string, ulong>? Counters, IReadOnlyList<MemberCounterDelta>? Members = null);
 
-public sealed record MemberCounterDelta(long Member, IReadOnlyDictionary<string, ulong> Counters);
+public sealed record MemberCounterDelta(long Member, IReadOnlyDictionary<string, ulong> Counters)
+{
+    internal string? ObservedHost { get; init; }
+}
