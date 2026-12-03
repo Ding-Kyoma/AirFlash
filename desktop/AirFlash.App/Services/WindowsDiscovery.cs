@@ -34,9 +34,9 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
     private string _interfaceId = "";
     private uint? _interfaceIndex;
     private TimeSpan _nextAdapterCheck;
+    private bool _checkingAdapter;
     private long _epoch;
     private long _publicationSequence;
-    private long _restartSequence;
     private bool _started;
     private bool _disposed;
     private bool _capacityReported;
@@ -71,15 +71,18 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
     public void SetInterface(string id)
     {
         ArgumentNullException.ThrowIfNull(id);
+        long epoch;
         lock (_sync)
         {
             if (_disposed || _interfaceId == id) return;
             _interfaceId = id;
-            ++_epoch; ++_restartSequence;
+            epoch = ++_epoch;
+            _interfaceIndex = null;
+            _checkingAdapter = _started;
             _records.Clear();
         }
         Publish();
-        Restart();
+        Restart(epoch);
     }
 
     public void Start()
@@ -115,7 +118,9 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
         lock (_sync)
         {
             if (_disposed || !_started) return;
-            _started = false; ++_epoch; ++_restartSequence; timer = _timer; _timer = null;
+            _started = false; ++_epoch;
+            _interfaceIndex = null; _checkingAdapter = false;
+            timer = _timer; _timer = null;
             foreach (var owner in _owners.Values) RetireLocked(owner, work);
             _pending.Clear(); _advertised.Clear(); _concurrencyReported = false;
             foreach (var browser in _browsers.Values) browser.Owner = null;
@@ -132,22 +137,34 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
     private void NetworkChanged(object? sender, EventArgs args) => Restart();
     private void NetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs args) => Restart();
 
-    private void Restart()
+    private void Restart(long? expectedEpoch = null)
     {
-        string selected; long sequence;
+        string selected; long epoch;
         lock (_sync)
         {
-            if (_disposed || !_started) return;
-            selected = _interfaceId; sequence = ++_restartSequence;
+            if (_disposed || !_started || expectedEpoch is { } expected && expected != _epoch) return;
+            selected = _interfaceId;
+            epoch = ++_epoch;
+            _interfaceIndex = null;
+            _checkingAdapter = true;
         }
-        uint? index; string? error = null;
-        try { index = DiscoveryInterface.ResolveIndex(selected, _adapters()); }
-        catch (NetworkInformationException exception) { error = exception.Message; index = null; }
+        var (index, error) = ReadInterface(selected);
+        CompleteRestart(epoch, index, error);
+    }
+
+    private (uint? Index, string? Error) ReadInterface(string selected)
+    {
+        try { return (DiscoveryInterface.ResolveIndex(selected, _adapters()), null); }
+        catch (NetworkInformationException exception) { return (null, exception.Message); }
+    }
+
+    private void CompleteRestart(long epoch, uint? index, string? error)
+    {
         var work = new Work();
         lock (_sync)
         {
-            if (_disposed || !_started || sequence != _restartSequence || selected != _interfaceId) return;
-            ++_epoch; _interfaceIndex = index; _nextAdapterCheck = Now + _policy.RefreshInterval;
+            if (_disposed || !_started || epoch != _epoch) return;
+            _checkingAdapter = false; _interfaceIndex = index; _nextAdapterCheck = Now + _policy.RefreshInterval;
             foreach (var owner in _owners.Values) RetireLocked(owner, work);
             _pending.Clear(); _advertised.Clear(); _concurrencyReported = false;
             // Cached entries remain visible on resume until advertised again.
@@ -169,25 +186,33 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
         string selected; uint? previous; long epoch; bool checkAdapter;
         lock (_sync)
         {
-            if (_disposed || !_started) return;
+            if (_disposed || !_started || _checkingAdapter) return;
             selected = _interfaceId; previous = _interfaceIndex; epoch = _epoch;
             checkAdapter = Now >= _nextAdapterCheck;
-            if (checkAdapter) _nextAdapterCheck = Now + _policy.RefreshInterval;
+            if (checkAdapter) _checkingAdapter = true;
         }
         if (checkAdapter)
         {
-            try
+            var (current, error) = ReadInterface(selected);
+            var changed = current != previous || error is not null;
+            lock (_sync)
             {
-                var current = DiscoveryInterface.ResolveIndex(selected, _adapters());
-                lock (_sync)
+                if (_disposed || !_started || epoch != _epoch) return;
+                if (changed)
                 {
-                    if (_disposed || epoch != _epoch || selected != _interfaceId) return;
+                    epoch = ++_epoch;
+                    _interfaceIndex = null;
                 }
-                if (current != previous) { Restart(); return; }
+                else
+                {
+                    _checkingAdapter = false;
+                    _nextAdapterCheck = Now + _policy.RefreshInterval;
+                }
             }
-            catch (NetworkInformationException exception)
+            if (changed)
             {
-                Report(exception.Message); Restart(); return;
+                CompleteRestart(epoch, current, error);
+                return;
             }
         }
         var work = new Work();
@@ -213,7 +238,9 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
 
     private void ScheduleLocked(TimeSpan now, Work work)
     {
-        if (_disposed || !_started || _interfaceIndex is not uint index) return;
+        // A callback or maintenance tick may reenter while adapter enumeration or
+        // the selection's empty-catalog notification is still in progress.
+        if (_disposed || !_started || _checkingAdapter || _interfaceIndex is not uint index) return;
         foreach (var browser in _browsers.Values)
         {
             if (browser.Owner is not null || browser.NextAttempt > now) continue;
@@ -662,7 +689,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
             lock (_sync)
             {
                 if (_disposed) return;
-                _disposed = true; ++_epoch; ++_restartSequence; timer = _timer; _timer = null;
+                _disposed = true; ++_epoch; timer = _timer; _timer = null;
                 foreach (var owner in _owners.Values) RetireLocked(owner, work);
                 _pending.Clear(); _advertised.Clear(); _records.Clear();
                 foreach (var browser in _browsers.Values) browser.Owner = null;
