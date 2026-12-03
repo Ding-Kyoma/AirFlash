@@ -1,5 +1,6 @@
 using AirFlash.Core;
 using Windows.Media.Control;
+using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 namespace AirFlash.App.Metadata;
 
 /// <summary>
@@ -43,26 +44,26 @@ public sealed class SmtcNowPlayingSource(Action<string>? log = null, Func<long?>
     }
     public Task<NowPlaying?> ReadAsync(CancellationToken cancellation)
         => Task.Run(() => Read(cancellation), cancellation);
-    private NowPlaying? Read(CancellationToken cancellation)
+    private NowPlaying? Read(CancellationToken cancellation, bool readArtwork = true)
     {
         try
         {
             _manager ??= GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask(cancellation).GetAwaiter().GetResult();
             var session = _manager.GetCurrentSession();
             if (session is null) { _coverKey = null; _jpeg = null; return null; }
+            var status = session.GetPlaybackInfo().PlaybackStatus;
+            if (HasEnded(status)) { _coverKey = null; _jpeg = null; return null; }
             var properties = session.TryGetMediaPropertiesAsync().AsTask(cancellation).GetAwaiter().GetResult();
-            var playback = session.GetPlaybackInfo();
             var timeline = session.GetTimelineProperties();
-            var playing = playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
-            var now = new AirFlash.Core.NowPlaying(
+            var now = new NowPlaying(
                 properties.Title ?? "",
                 properties.Artist ?? "",
                 properties.AlbumTitle ?? "",
                 properties.Genres?.FirstOrDefault() ?? "",
-                playing,
+                status == PlaybackStatus.Playing,
                 Math.Max(0, (long)(timeline.EndTime - timeline.StartTime).TotalMilliseconds),
                 Math.Max(0, (long)(timeline.Position - timeline.StartTime).TotalMilliseconds));
-            if (artworkGeneration?.Invoke() is not long generation || now.IsEmpty)
+            if (!readArtwork || artworkGeneration?.Invoke() is not long generation || now.IsEmpty)
             {
                 _coverKey = null; _jpeg = null;
                 return now;
@@ -73,6 +74,7 @@ public sealed class SmtcNowPlayingSource(Action<string>? log = null, Func<long?>
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
                 timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                bool changed = false;
                 try
                 {
                     var image = properties.Thumbnail is { } thumb
@@ -81,31 +83,42 @@ public sealed class SmtcNowPlayingSource(Action<string>? log = null, Func<long?>
                     if (image is not null)
                     {
                         var current = _manager.GetCurrentSession();
-                        if (current is null || current.SourceAppUserModelId != session.SourceAppUserModelId) return null;
-                        var check = current.TryGetMediaPropertiesAsync().AsTask(timeout.Token).GetAwaiter().GetResult();
-                        if ((check.Title ?? "") != now.Title || (check.Artist ?? "") != now.Artist || (check.AlbumTitle ?? "") != now.Album) return null;
+                        changed = current is null || current.SourceAppUserModelId != session.SourceAppUserModelId
+                            || current.GetPlaybackInfo().PlaybackStatus != status;
+                        if (!changed)
+                        {
+                            var check = current!.TryGetMediaPropertiesAsync().AsTask(timeout.Token).GetAwaiter().GetResult();
+                            changed = (check.Title ?? "") != now.Title || (check.Artist ?? "") != now.Artist || (check.AlbumTitle ?? "") != now.Album;
+                        }
                     }
-                    if (image is null || !_jpeg.AsSpan().SequenceEqual(image)) _jpeg = image;
-                    _nextCoverCheck = Environment.TickCount64 + (_jpeg is null ? 4000 : 30000);
+                    if (!changed)
+                    {
+                        if (image is null || !_jpeg.AsSpan().SequenceEqual(image)) _jpeg = image;
+                        _nextCoverCheck = Environment.TickCount64 + (_jpeg is null ? 4000 : 30000);
+                    }
                 }
                 catch (Exception error) when (!cancellation.IsCancellationRequested)
                 {
                     _nextCoverCheck = Environment.TickCount64 + 10000;
                     log?.Invoke($"Player artwork unavailable: {Detail(error)}");
                 }
+                // Sample the new track once without waiting on another thumbnail.
+                if (changed) return Read(cancellation, readArtwork: false);
             }
             return now with { ArtworkGeneration = generation, ArtworkJpeg = _jpeg };
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception error)
         {
-            log?.Invoke(L.Format("Now Playing source unavailable: {0}", Detail(error)));
+            // A transient read error gives the pump no new observation.
             // Forget the manager so a later poll can recreate it after the media
             // session restarts.
             _manager = null;
-            return null;
+            throw new IOException(L.Format("Now Playing source unavailable: {0}", Detail(error)), error);
         }
     }
+    internal static bool HasEnded(PlaybackStatus status) => status is PlaybackStatus.Closed or PlaybackStatus.Stopped;
+
     // Keep the HRESULT and type in the log: WinRT failures often carry no message.
     private static string Detail(Exception error) => $"{error.GetType().Name} 0x{error.HResult:X8} {error.Message}".TrimEnd();
 }

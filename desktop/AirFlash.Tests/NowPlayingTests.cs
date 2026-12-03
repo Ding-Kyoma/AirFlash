@@ -34,9 +34,11 @@ public sealed class NowPlayingTests
     {
         public NowPlaying? Value;
         public int Reads;
+        public Exception? ReadError;
         public Task<NowPlaying?> ReadAsync(CancellationToken cancellation)
         {
             Reads++;
+            if (ReadError is not null) throw ReadError;
             return Task.FromResult(Value);
         }
     }
@@ -172,6 +174,22 @@ public sealed class NowPlayingTests
         Assert.Null(await pump.PollAsync(default));
         now += 400;
         Assert.Equal(source.Value, await pump.PollAsync(default));
+    }
+
+    [Fact]
+    public async Task A_transient_read_failure_preserves_the_last_published_track()
+    {
+        var source = new Source { Value = Track(playing: false) };
+        var pump = new NowPlayingPump(source) { Settle = TimeSpan.Zero };
+        var track = await pump.PollAsync(default);
+        var clears = 0;
+        pump.SourceCleared += () => clears++;
+        source.ReadError = new IOException("synthetic read failure");
+        await Assert.ThrowsAsync<IOException>(() => pump.PollAsync(default));
+        source.ReadError = null;
+        Assert.Null(await pump.PollAsync(default));
+        Assert.Same(track, pump.LastPublished);
+        Assert.Equal(0, clears);
     }
 
     [Fact]
