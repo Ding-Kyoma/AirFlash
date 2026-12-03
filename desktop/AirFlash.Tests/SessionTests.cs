@@ -591,6 +591,76 @@ public sealed class SessionTests
     }
 
     private static Receiver Pod(string id = "a") => new(id, id, "127.0.0.1");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OneAutomaticRequestIsAdmittedFromIdleOrError(bool startInError)
+    {
+        var first = new FakeConnection(false);
+        var attempt = new FakeConnection();
+        var factory = new FakeFactory(startInError ? [first, attempt] : [attempt]);
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        if (startInError)
+        {
+            await controller.StartAsync(Pod(), Settings());
+            await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            first.EmitData(new { @event = "error", code = "fixture", message = "synthetic failure", retryable = false });
+            await Until(() => controller.Snapshot.State == PlaybackState.Error);
+        }
+        var request = controller.CaptureAutomaticRequest();
+        Assert.True(await controller.TryStartAutomaticAsync(request, Pod(), Settings()));
+        Assert.False(await controller.TryStartAutomaticAsync(request, Pod("other"), Settings()));
+        await attempt.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal("automatic", Assert.Single(attempt.Commands, c => c.Command == "start").Parameters.Text("intent"));
+        Assert.Equal("a", controller.Snapshot.Receiver?.Id);
+        Assert.Equal(startInError ? 2 : 1, factory.OpenCount);
+    }
+
+    [Theory]
+    [InlineData("stop")]
+    [InlineData("pair")]
+    [InlineData("play")]
+    [InlineData("changed")]
+    public async Task AutomaticAdmissionRechecksUserIntentAndEligibilityAfterCleanup(string change)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var audio = new FakeAudio { RestoreEntered = entered, RestoreGate = release };
+        var engine = new FakeConnection();
+        var factory = new FakeFactory(engine);
+        await using var controller = new SessionController(factory, audio, timing: Fast, sessionRecords: _ => { });
+        var eligible = true;
+        var request = controller.CaptureAutomaticRequest();
+        var admission = controller.TryStartAutomaticAsync(request, Pod("old"), Settings(), () => Volatile.Read(ref eligible));
+        Task explicitCommand = Task.CompletedTask;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            explicitCommand = change switch
+            {
+                "stop" => controller.StopAsync(),
+                "pair" => controller.PairAsync(Pod("new"), Settings(), (_, _) => Task.FromResult<string?>("1234")),
+                "play" => controller.StartAsync(Pod("new"), Settings()),
+                _ => Task.CompletedTask
+            };
+            if (change == "changed") Volatile.Write(ref eligible, false);
+        }
+        finally { release.TrySetResult(); }
+        Assert.False(await admission.WaitAsync(TimeSpan.FromSeconds(3)));
+        await explicitCommand.WaitAsync(TimeSpan.FromSeconds(3));
+        if (change is "pair" or "play")
+        {
+            await (change == "pair" ? engine.PairSent.Task : engine.Started.Task).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Single(engine.Commands, c => c.Command is "start" or "pair");
+            Assert.Equal(1, factory.OpenCount);
+        }
+        else
+        {
+            Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+            Assert.Equal(0, factory.OpenCount);
+        }
+    }
     private static AppSettings Settings() => new() { LatencyMode = "normal", AutoConnectOnDiscover = false, ForceReconnect = false, MasterVolume = 10 };
     private static readonly SessionTiming Fast = new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(10));
     private static EqualizerSettings Sound(double gain) { var eq = new EqualizerSettings { Enabled = true }; eq.SetBand(0, gain); return eq; }

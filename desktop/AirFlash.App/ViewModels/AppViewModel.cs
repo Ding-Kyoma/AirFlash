@@ -21,6 +21,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private readonly Dictionary<string, Receiver> _known = [];
     public IReadOnlyDictionary<string, string> ReceiverMigrations { get; private set; } = new Dictionary<string, string>();
     private readonly HashSet<string> _autoAttempted = [];
+    private long _eligibilityRevision;
+    private int _pendingEligibility;
     private readonly DispatcherTimer _volumeTimer;
     private readonly DispatcherTimer _autoTimer;
     private readonly DispatcherTimer _startupDiscoveryTimer;
@@ -189,7 +191,11 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         // the engine turns it into the receiver's SET_PARAMETER payloads.
         NowPlaying = new NowPlayingPump(nowPlayingSource, log: AppPaths.Log);
         _nowPlayingWork = Task.Run(() => NowPlaying.RunAsync(now => _ = Session.PublishNowPlayingAsync(now, _nowPlayingStop.Token), _nowPlayingStop.Token));
-        _discovery.Changed += list => _dispatcher.BeginInvoke(() => OnDiscovered(list));
+        _discovery.Changed += list =>
+        {
+            BeginEligibilityChange();
+            _dispatcher.BeginInvoke(() => OnDiscovered(list));
+        };
         _discovery.Failed += message => _dispatcher.BeginInvoke(() => ShowError(new IOException(message)));
         _discovery.RunningChanged += running => _dispatcher.BeginInvoke(() =>
         {
@@ -308,9 +314,9 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     }
     private async void OnDiscovered(IReadOnlyList<Receiver> list)
     {
-        if (_closing || _resetting) return;
         try
         {
+            if (_closing || _resetting) return;
             await _settingsGate.WaitAsync();
             try
             {
@@ -320,6 +326,16 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             finally { _settingsGate.Release(); if (_volumeDirty && !_closing) { _volumeTimer.Stop(); _volumeTimer.Start(); } }
         }
         catch (Exception error) { ShowError(error); }
+        finally { EndEligibilityChange(); }
+    }
+    private void BeginEligibilityChange()
+    {
+        Interlocked.Increment(ref _pendingEligibility);
+        Interlocked.Increment(ref _eligibilityRevision);
+    }
+    private void EndEligibilityChange()
+    {
+        if (Interlocked.Decrement(ref _pendingEligibility) == 0) ScheduleAutoConnect();
     }
     private async Task ReconcileDiscoveryAsync(IReadOnlyList<Receiver> list)
     {
@@ -495,6 +511,12 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public Task ToggleAsync(Receiver receiver) => ToggleAsync(receiver, SessionStartIntent.Manual);
     private async Task ToggleAsync(Receiver receiver, SessionStartIntent startIntent)
     {
+        if (startIntent == SessionStartIntent.Automatic)
+        {
+            await StartAutomaticAsync(receiver);
+            return;
+        }
+        Session.InvalidateAutomaticRequests();
         if (_closing || IsStopping) return;
         if (_snapshot.IsActive && _snapshot.Receiver?.Id == receiver.Id) { await StopAsync(); return; }
         if (_closing || _resetting || !EngineReady || Session.NeedsCleanup) return;
@@ -508,10 +530,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             if (_closing || _resetting || IsStopping || intent != _playIntent || !EngineReady || Session.NeedsCleanup) return;
             if (_settings.CaptureMode == "loopback") _defaultEndpoint = await _audio.GetDefaultEndpointIdAsync();
             if (_closing || _resetting || IsStopping || intent != _playIntent) return;
-            if (startIntent == SessionStartIntent.Manual) _autoSuppressed = false;
+            _autoSuppressed = false;
             Notice = "";
             _autoAttempted.Add(receiver.Id);
-            await Session.StartAsync(receiver, _settings.Clone(), startIntent);
+            await Session.StartAsync(receiver, _settings.Clone());
             if (intent != _playIntent) return;
             _settings.LastReceiverId = receiver.Id;
             VolumeChanged();
@@ -564,6 +586,33 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         var receiver = eligible.OrderByDescending(r => r.Id == _settings.LastReceiverId).FirstOrDefault();
         if (receiver is not null && !_autoAttempted.Contains(receiver.Id)) await ToggleAsync(receiver, SessionStartIntent.Automatic);
     }
+    private async Task StartAutomaticAsync(Receiver selected)
+    {
+        var request = Session.CaptureAutomaticRequest();
+        var revision = Volatile.Read(ref _eligibilityRevision);
+        await FlushVolumeAsync();
+        await _settingsGate.WaitAsync();
+        try
+        {
+            if (_closing || _resetting || IsStopping || !EngineReady || _autoSuppressed || !StillEligible()) return;
+            var id = ReceiverIdentity.Resolve(ReceiverMigrations.GetValueOrDefault(selected.Id, selected.Id), _settings.ReceiverAliases);
+            var candidate = AllReceivers.FirstOrDefault(receiver => receiver.Id == id);
+            if (candidate is not { Complete: true, Online: true } || _autoAttempted.Contains(candidate.Id)) return;
+            var options = _settings.ReadOptions(candidate.Id);
+            if (options.Hidden || !(options.AutoConnect ?? _settings.AutoConnectOnDiscover)) return;
+            var endpoint = _settings.CaptureMode == "loopback" ? await _audio.GetDefaultEndpointIdAsync() : _defaultEndpoint;
+            if (!await Session.TryStartAutomaticAsync(request, candidate, _settings.Clone(), StillEligible)) return;
+            _defaultEndpoint = endpoint;
+            _autoAttempted.Add(candidate.Id);
+            _settings.LastReceiverId = candidate.Id;
+            VolumeChanged();
+
+            bool StillEligible() => Volatile.Read(ref _pendingEligibility) == 0 && Volatile.Read(ref _eligibilityRevision) == revision;
+        }
+        finally { _settingsGate.Release(); }
+        await FlushVolumeAsync();
+    }
+
     public DeviceVolumeState ReceiverVolume(string id) => _snapshot.State is PlaybackState.Streaming or PlaybackState.Standby
         ? _snapshot.Receiver?.IsSoftwareGroup == true ? _snapshot.MemberVolumes?.GetValueOrDefault(id) ?? new() : _snapshot.Receiver?.Id == id ? _snapshot.DeviceVolume ?? new() : new() : new();
     public async Task ToggleReceiverMuteAsync(string id)
@@ -633,6 +682,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (_closing || _resetting) throw new InvalidOperationException(L.Get("The application is closing."));
         baseline = baseline.Clone(); draft = draft.Clone();
         _volumeTimer.Stop();
+        BeginEligibilityChange();
         using (UiPerformance.Measure("apply.queue")) await _settingsGate.WaitAsync();
         try
         {
@@ -708,12 +758,13 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             ScheduleAutoConnect();
             return new(merged, audioError);
         }
-        finally { _settingsGate.Release(); if (_volumeDirty && !_closing) { _volumeTimer.Stop(); _volumeTimer.Start(); } }
+        finally { _settingsGate.Release(); EndEligibilityChange(); if (_volumeDirty && !_closing) { _volumeTimer.Stop(); _volumeTimer.Start(); } }
     }
     public void ShowError(Exception error) { AppPaths.Log(error.ToString()); Notice = error.Message; }
     public async Task ResetAsync()
     {
         if (_closing || _resetting) return;
+        Session.InvalidateAutomaticRequests();
         _resetting = true;
         var acquired = false; var cleared = false; var oldStartup = _settings.StartAtLogin;
         try
@@ -764,6 +815,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public ValueTask DisposeAsync() => new(_disposeTask ??= DisposeCoreAsync());
     private async Task DisposeCoreAsync()
     {
+        Session.InvalidateAutomaticRequests();
         _closing = true; Updates.Dispose(); _volumeTimer.Stop(); _autoTimer.Stop(); _startupDiscoveryTimer.Stop(); _discoverySearchTimer.Stop(); _discovery.Dispose();
         _nowPlayingStop.Cancel();
         await _nowPlayingWork;

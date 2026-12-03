@@ -23,6 +23,12 @@ public sealed record SessionTiming(TimeSpan Connect, TimeSpan Read, TimeSpan Pin
 public sealed class SessionController(IEngineFactory factory, IAudioService audio, Action<string>? log = null, SessionTiming? timing = null, Action<DesktopSessionRecord>? sessionRecords = null, TimeProvider? clock = null) : IAsyncDisposable
 {
     private readonly SemaphoreSlim _serial = new(1, 1);
+    // This intent changes synchronously on a user's command, even when the command is queued behind _serial.
+    private long _explicitIntent;
+    public readonly record struct AutomaticRequest(long Generation, long ExplicitIntent);
+    public AutomaticRequest CaptureAutomaticRequest() { lock (_sync) return new(_generation, _explicitIntent); }
+    public void InvalidateAutomaticRequests() { lock (_sync) ++_explicitIntent; }
+
     private long _soundGlowSequence;
     private bool _soundGlowSupported;
     private bool _playerArtworkSupported, _followPlayerArtwork;
@@ -389,6 +395,41 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     public async Task StartAsync(Receiver receiver, AppSettings settings, SessionStartIntent intent = SessionStartIntent.Manual)
     {
+        if (intent == SessionStartIntent.Automatic)
+        {
+            await TryStartAutomaticAsync(CaptureAutomaticRequest(), receiver, settings).ConfigureAwait(false);
+            return;
+        }
+        InvalidateAutomaticRequests();
+        ValidateStart(receiver, settings);
+        await _serial.WaitAsync().ConfigureAwait(false);
+        try { await StartLockedAsync(receiver, settings, null, "user_play", intent: intent).ConfigureAwait(false); }
+        finally { _serial.Release(); }
+    }
+
+    public async Task<bool> TryStartAutomaticAsync(AutomaticRequest request, Receiver receiver, AppSettings settings,
+        Func<bool>? stillEligible = null)
+    {
+        if (!receiver.Online || !receiver.Complete) return false;
+        await _serial.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_sync)
+            {
+                if (_generation != request.Generation || _snapshot.State is not (PlaybackState.Idle or PlaybackState.Error)
+                    || NeedsCleanup || _manualRecoveryRequired || !CurrentRequest()) return false;
+            }
+            ValidateStart(receiver, settings);
+            return await StartLockedAsync(receiver, settings, null, "automatic_play", automaticRequest: CurrentRequest).ConfigureAwait(false);
+        }
+        finally { _serial.Release(); }
+
+        // Called under _sync; the policy callback reads only the application revision and pending count.
+        bool CurrentRequest() => _explicitIntent == request.ExplicitIntent && (stillEligible?.Invoke() ?? true);
+    }
+
+    private static void ValidateStart(Receiver receiver, AppSettings settings)
+    {
         if (!receiver.Complete) throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("All multi-room members must be online.") : L.Get("Both stereo pair members must be online."));
         if (settings.Validate() is { } validation) throw new ArgumentException(validation, nameof(settings));
         if (LatencyPolicy.ForceConflict(settings, receiver) is { } conflict) throw new InvalidOperationException(conflict);
@@ -399,31 +440,44 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             if (!receiver.Online || distinctCount != expectedCount || (receiver.GroupMode == "multi_room" && expectedCount < 2))
                 throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Multi-room groups require distinct independent receivers.") : L.Get("Stereo groups require two distinct independent receivers."));
         }
-        await _serial.WaitAsync().ConfigureAwait(false);
-        try { await StartLockedAsync(receiver, settings, null, intent == SessionStartIntent.Manual ? "user_play" : "automatic_play", intent: intent).ConfigureAwait(false); }
-        finally { _serial.Release(); }
     }
     public async Task PairAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>> requestPin)
     {
+        InvalidateAutomaticRequests();
         if (!receiver.Complete) throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Wait until all multi-room members are online before pairing.") : L.Get("Wait until both stereo pair members are online before pairing."));
         await _serial.WaitAsync().ConfigureAwait(false);
         try { await StartLockedAsync(receiver, settings, requestPin, "user_pair", intent: SessionStartIntent.Manual).ConfigureAwait(false); }
         finally { _serial.Release(); }
     }
-    private async Task StartLockedAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>>? requestPin, string reason, string[]? changedFields = null, SessionStartIntent intent = SessionStartIntent.Automatic)
+    private async Task<bool> StartLockedAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>>? requestPin, string reason, string[]? changedFields = null, SessionStartIntent intent = SessionStartIntent.Automatic, Func<bool>? automaticRequest = null)
     {
         lock (_sync)
         {
-            if (_manualRecoveryRequired && intent == SessionStartIntent.Automatic) return;
+            if (_manualRecoveryRequired && intent == SessionStartIntent.Automatic || automaticRequest?.Invoke() == false) return false;
         }
         log?.Invoke($"Session start reason={reason}; changed_fields={string.Join(",", changedFields ?? [])}");
         await StopLockedAsync().ConfigureAwait(false);
         lock (_sync) { if (intent == SessionStartIntent.Manual) _manualRecoveryRequired = false; }
-        _settings = settings.Clone(); _receiver = receiver;
-        var epoch = ++_generation;
-        lock (_sync) { _diagnostics = new(); _warnings.Clear(); _snapshot = new(PlaybackState.Idle); _lastDiagnostic = null; _adaptive.Reset(); }
-        _lifetime = new();
-        var cancellation = _lifetime.Token;
+        long epoch;
+        CancellationTokenSource? lifetime = null;
+        lock (_sync)
+        {
+            // Cleanup may have yielded to an explicit command or a change in candidate eligibility.
+            if (automaticRequest?.Invoke() == false)
+            {
+                _receiver = null;
+                epoch = _generation;
+            }
+            else
+            {
+                _settings = settings.Clone(); _receiver = receiver;
+                epoch = ++_generation;
+                _diagnostics = new(); _warnings.Clear(); _snapshot = new(PlaybackState.Idle); _lastDiagnostic = null; _adaptive.Reset();
+                _lifetime = lifetime = new();
+            }
+        }
+        if (lifetime is null) { Publish(epoch, PlaybackState.Idle); return false; }
+        var cancellation = lifetime.Token;
         Publish(epoch, requestPin is null ? PlaybackState.Connecting : PlaybackState.Pairing);
         _work = Task.Run(async () =>
         {
@@ -442,13 +496,14 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             catch (Exception error) { if (RecordFailure(epoch, error) is { } notice) Publish(epoch, FailureState(notice), FailureMessage(receiver, notice), failure: notice); }
             finally { await RestoreAudioAsync().ConfigureAwait(false); }
         }, CancellationToken.None);
+        return true;
     }
     public async Task StopAsync()
     {
         // A live command may hold _serial while waiting for the engine pipe.
         // Cancel the worker first so its disposal can interrupt that write.
         CancellationTokenSource? lifetime;
-        lock (_sync) lifetime = _lifetime;
+        lock (_sync) { ++_explicitIntent; lifetime = _lifetime; }
         if (lifetime is not null)
             try { await lifetime.CancelAsync().ConfigureAwait(false); }
             catch (ObjectDisposedException) { }
