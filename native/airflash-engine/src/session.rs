@@ -2225,6 +2225,14 @@ fn send_packets(
     let rate = options.sample_rate;
     let start = Instant::now();
     let base_ns = clock.now_ns();
+    let receiver_ended = std::sync::Arc::default();
+    for member in members.iter() {
+        member
+            .conn
+            .lock()
+            .unwrap()
+            .share_receiver_end(&receiver_ended);
+    }
     let negotiated_baseline = members.iter().map(|m| m.media.latency()).max().unwrap();
     let common_latency = negotiated_baseline
         + Duration::from_millis(
@@ -2877,11 +2885,16 @@ fn send_packets(
     // return it after the summary has been emitted.
     let drained = if outcome.is_ok() {
         (|| -> Result<()> {
-            if let Some(source) = &live {
+            if let Some(source) = &live
+                && !receiver_ended.load(Ordering::Acquire)
+            {
                 let render = offset_deadline(schedule.playout_deadline(), common_latency, 0)?;
                 let (fade, _) = source.silence_packet(0.0)?;
                 let mut sent = true;
                 for member in members.iter_mut() {
+                    if receiver_ended.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     sent &= member
                         .media
                         .send(
@@ -2907,7 +2920,7 @@ fn send_packets(
                                 .max()
                                 .unwrap_or(0),
                         );
-                    while Instant::now() < until {
+                    while Instant::now() < until && !receiver_ended.load(Ordering::Acquire) {
                         if members
                             .iter_mut()
                             .any(|m| m.media.service_buffered(Instant::now()).is_err())
@@ -2921,7 +2934,9 @@ fn send_packets(
                 // is a deliberate end of the timeline, not a `flush` reset: the
                 // receiver is never asked to discard queued audio, so a normal
                 // stop keeps every reset bucket at zero.
-                emit(json!({"event":"timeline_drained","faded":sent}));
+                if !receiver_ended.load(Ordering::Acquire) {
+                    emit(json!({"event":"timeline_drained","faded":sent}));
+                }
             }
             Ok(())
         })()
@@ -4107,8 +4122,16 @@ mod tests {
                 } else {
                     Vec::new()
                 };
+                let mut close_header = "";
+                if request.first.starts_with("GET /test-peer-end ") {
+                    connection
+                        .write(b"TEARDOWN rtsp://127.0.0.1/test RTSP/1.0\r\nCSeq: 4242\r\n\r\n")
+                        .unwrap();
+                } else if request.first.starts_with("GET /test-advisory-close ") {
+                    close_header = "Connection: close\r\n";
+                }
                 let response = format!(
-                    "RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
+                    "RTSP/1.0 200 OK\r\nCSeq: {}\r\n{close_header}Content-Length: {}\r\n\r\n",
                     request.headers["cseq"],
                     body.len()
                 );
@@ -4181,6 +4204,100 @@ mod tests {
         };
         (member, worker, methods)
     }
+    #[test]
+    fn group_stop_preserves_normal_fade_and_teardown() {
+        verify_group_shutdown("/test-ordinary", "streaming", true, true);
+    }
+
+    #[test]
+    fn group_stop_preserves_fade_after_advisory_close() {
+        verify_group_shutdown("/test-advisory-close", "streaming", true, true);
+    }
+
+    #[test]
+    fn group_stop_skips_final_media_and_teardown_after_parsed_peer_end() {
+        verify_group_shutdown("/test-peer-end", "streaming", false, false);
+    }
+
+    #[test]
+    fn group_stop_rechecks_peer_end_after_final_media() {
+        verify_group_shutdown("/test-peer-end", "transport_metrics", true, false);
+    }
+
+    fn verify_group_shutdown(
+        path: &str,
+        inject_at: &str,
+        expect_fade: bool,
+        expect_teardown: bool,
+    ) {
+        let (mut members, receivers): (Vec<_>, Vec<_>) = (0..2)
+            .map(|_| {
+                let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+                receiver.set_nonblocking(true).unwrap();
+                let address = receiver.local_addr().unwrap();
+                let (mut member, worker, requests) = local_member_with(address, None);
+                member.media.connect_audio(address).unwrap();
+                (member, (receiver, worker, requests))
+            })
+            .unzip();
+        // Use the second association. A per-connection shutdown guard alone
+        // would still send the first member a stale TEARDOWN.
+        let control = members[1].conn.clone();
+        let cancel = Cancellation::default();
+        let source = crate::live::tests::source();
+        let events = std::sync::Mutex::new(Vec::new());
+        let result = send_packets(
+            &summary_options("", "native_stereo", 0),
+            &cancel,
+            &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            crate::volume::Control::default(),
+            Some(&source),
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            None,
+            &mut preemption::TakeoverCounters::default(),
+            &[],
+            None,
+            &|event| {
+                if event["event"] == inject_at {
+                    let mut connection = control.lock().unwrap();
+                    connection.request("GET", path, &[], &[]).unwrap();
+                    if path == "/test-advisory-close" {
+                        // Isolate the advisory header from a separately failed
+                        // feedback worker, which has its own ownership policy.
+                        assert!(connection.take_close_requested());
+                    }
+                }
+                if event["event"] == "streaming" {
+                    cancel.cancel();
+                }
+                events.lock().unwrap().push(event);
+            },
+        );
+        assert!(matches!(result, Ok(StreamEnd::Finished)), "{result:?}");
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            events.iter().any(|e| e["event"] == "timeline_drained" && e["faded"] == true),
+            expect_fade
+        );
+        assert_eq!(
+            events.iter().filter(|e| e["event"] == "session_summary").count(),
+            1
+        );
+        drop(control);
+        drop(members);
+        for (receiver, worker, requests) in receivers {
+            worker.join().unwrap();
+            assert_eq!(receiver.recv(&mut [0; 2048]).is_ok(), expect_fade);
+            assert_eq!(
+                requests.lock().unwrap().iter().filter(|method| *method == "TEARDOWN").count(),
+                expect_teardown as usize
+            );
+        }
+    }
+
     #[test]
     fn feedback_eof_without_teardown_keeps_the_group_playing() {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
