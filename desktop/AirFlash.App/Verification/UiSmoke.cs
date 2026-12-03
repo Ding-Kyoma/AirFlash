@@ -41,6 +41,16 @@ internal static class UiSmoke
         Check(startupText.Contains("Startup stage=platform", StringComparison.Ordinal)
             && startupText.Contains("Startup stage=wpf-resources ready", StringComparison.Ordinal),
             "both startup stages are recorded in isolated smoke logs", checks);
+        if (args.Contains("--ui-monitor-counters-smoke"))
+        {
+            try
+            {
+                await VerifyMonitorCountersAsync(checks);
+                App.WriteOutput(args, new { ok = true, checks });
+                return 0;
+            }
+            catch (Exception error) { App.WriteOutput(args, new { ok = false, checks, error = error.ToString() }); return 1; }
+        }
         if (args.Contains("--ui-regression") || args.Contains("--ui-regression-smoke") || args.Contains("--receiver-settings-regression"))
         {
             try
@@ -98,16 +108,6 @@ internal static class UiSmoke
             {
                 await UiPairingInputs.RunAsync(checks, args.Contains("--ui-pairing-clipboard"));
                 App.WriteOutput(args, new { ok = true, checks, note = "Synthetic pairing commands and modal PIN input only." });
-                return 0;
-            }
-            catch (Exception error) { App.WriteOutput(args, new { ok = false, checks, error = error.ToString() }); return 1; }
-        }
-        if (args.Contains("--ui-monitor-counters-smoke"))
-        {
-            try
-            {
-                await VerifyMonitorCountersAsync(checks);
-                App.WriteOutput(args, new { ok = true, checks });
                 return 0;
             }
             catch (Exception error) { App.WriteOutput(args, new { ok = false, checks, error = error.ToString() }); return 1; }
