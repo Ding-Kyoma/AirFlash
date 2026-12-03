@@ -102,6 +102,16 @@ internal static class UiSmoke
             }
             catch (Exception error) { App.WriteOutput(args, new { ok = false, checks, error = error.ToString() }); return 1; }
         }
+        if (args.Contains("--ui-monitor-counters-smoke"))
+        {
+            try
+            {
+                await VerifyMonitorCountersAsync(checks);
+                App.WriteOutput(args, new { ok = true, checks });
+                return 0;
+            }
+            catch (Exception error) { App.WriteOutput(args, new { ok = false, checks, error = error.ToString() }); return 1; }
+        }
         if (args.Contains("--ui-scroll-smoke"))
         {
             try
@@ -507,6 +517,56 @@ internal static class UiSmoke
         Color color => color,
         _ => throw new InvalidOperationException($"Resource '{key}' is not a color or brush.")
     };
+    private static async Task VerifyMonitorCountersAsync(List<string> checks)
+    {
+        var factory = new MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(new MemoryStore(), new MockDiscovery(), new MockAutostart(),
+            new MockAudio(), factory, Application.Current.Dispatcher);
+        string? copied = null;
+        var failCopy = false;
+        var window = new SettingsWindow(app, text =>
+        {
+            if (failCopy) throw new IOException("Synthetic clipboard failure");
+            copied = text;
+        });
+        try
+        {
+            window.ViewModel.SelectedPage = SettingsViewModel.MonitorPage;
+            window.Show();
+            await Pump();
+            var copy = Descendants(window).OfType<Button>().Single(button => button.Name == "CopyDiagnosticsButton");
+            Check(copy.IsVisible && copy.IsEnabled && ReferenceEquals(copy.Command, window.ViewModel.CopyDiagnosticsCommand)
+                && System.Windows.Automation.AutomationProperties.GetName(copy) == L.Get("Copy diagnostics"),
+                "Monitor exposes the localized diagnostics copy command", checks);
+            var expected = app.Diagnostics();
+            Invoke(copy);
+            await Until(() => copied == expected);
+            Check(Descendants(window).OfType<TextBlock>().Single(block => block.Name == "MonitorPaddedFramesValue").Text == "—"
+                && Descendants(window).OfType<TextBlock>().Single(block => block.Name == "MonitorFullyPaddedPacketsValue").Text == "—",
+                "Monitor shows unavailable padding before capture", checks);
+            failCopy = true;
+            Invoke(copy);
+            await Until(() => window.ViewModel.Error == "Synthetic clipboard failure");
+            checks.Add("Monitor presents a clipboard write failure");
+            await app.Session.StartAsync(new("synthetic-monitor", "Synthetic monitor", "127.0.0.1"), app.Settings.Clone());
+            await Until(() => app.Snapshot.State == PlaybackState.Streaming);
+            factory.EmitEvent!(new { @event = "capture_metrics", metrics = new { padded_frames = 0UL, fully_padded_packets = 0UL } });
+            await Until(() => app.MonitorPaddedFrames == "0" && app.MonitorFullyPaddedPackets == "0");
+            factory.EmitEvent!(new { @event = "capture_metrics", metrics = new { padded_frames = 353UL, fully_padded_packets = 1UL } });
+            await Until(() => Descendants(window).OfType<TextBlock>().Single(block => block.Name == "MonitorPaddedFramesValue").Text == "353"
+                && Descendants(window).OfType<TextBlock>().Single(block => block.Name == "MonitorFullyPaddedPacketsValue").Text == "1");
+            failCopy = false;
+            copied = null;
+            expected = app.Diagnostics();
+            Invoke(copy);
+            await Until(() => copied == expected);
+            Check(app.Snapshot.Diagnostics?.CounterDeltaHistory?.Single().Counters?["padded_frames"] == 353UL
+                && copied!.Contains("padded_frames", StringComparison.Ordinal),
+                "Live Monitor bindings and copied diagnostics contain the received counter change", checks);
+        }
+        finally { window.Close(); }
+    }
+
     private static async Task Pump() { await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); await Task.Delay(70); }
     private static async Task Until(Func<bool> predicate)
     {
@@ -621,6 +681,7 @@ internal static class UiSmoke
         public TaskCompletionSource? StopEntered, StopGate;
         public bool FailOpen;
         public bool AutoReady = true;
+        public bool PeriodicMetrics = true;
         public bool SupportsAdaptiveLead;
         public Action<object>? EmitEvent;
         public ConcurrentQueue<JsonElement> Commands { get; } = new();
@@ -671,6 +732,7 @@ internal static class UiSmoke
                 var hosts = data.Text("group_mode") is "software_stereo" or "multi_room" ? data.GetProperty("peers").EnumerateArray().Select(p => p.Text("host")).ToArray() : [_host];
                 foreach (var host in hosts)
                     Emit(session, new { @event = "device_volume", host, volume = _volumes[host], sequence = 0, status = "confirmed", available = true });
+                if (!factory.PeriodicMetrics) return Task.CompletedTask;
                 _metrics = new(); var token = _metrics.Token;
                 _ = Task.Run(async () => { try { while (!token.IsCancellationRequested) { Emit(session, new { @event = "capture_metrics", metrics = new { capture_to_send_p95_ms = 10.8, max_queue_age_ms = 11.8, underrun_packets = 0, dropped_frames = 0, input_rate = 48000 } }); Emit(session, new { @event = "transport_metrics", session_uptime_ms = 123456, sender_late_recoveries = 2, skipped_packets = 10, members = new[] { new { host = "192.0.2.1", media = new { packets_sent = 12000, media_send_errors = 1, sync_send_errors = 0, retransmit_requests = 6, retransmits_sent = 5, retransmit_missing = 0, retransmit_expired = 1, retransmit_queue_drops = 0, retransmit_send_errors = 0, receiver_latency_ms = 150, receiver_latency_estimated = true }, health = new { feedback_rtt_ms = 4.2, feedback_failures = 0, feedback_delayed = false } } } }); await Task.Delay(350, token); } } catch (OperationCanceledException) { } }, CancellationToken.None);
             }

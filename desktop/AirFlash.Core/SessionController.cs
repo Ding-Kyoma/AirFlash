@@ -7,7 +7,11 @@ namespace AirFlash.Core;
 public enum PlaybackState { Idle, Connecting, Streaming, Standby, Pairing, Error, Preempted }
 public enum SessionStartIntent { Manual, Automatic }
 public sealed record StreamMetrics(double? CaptureToSendP95 = null, double? MaxQueueAge = null, long? Underruns = null, long? DroppedFrames = null, int? InputRate = null,
-    long? Rebinds = null, long? SilentProbes = null, long? RebindStorms = null, string? InputFormat = null, bool? BitExact = null, long? Slips = null, double? SlipInterval = null);
+    long? Rebinds = null, long? SilentProbes = null, long? RebindStorms = null, string? InputFormat = null, bool? BitExact = null, long? Slips = null, double? SlipInterval = null)
+{
+    public ulong? PaddedFrames { get; init; }
+    public ulong? FullyPaddedPackets { get; init; }
+}
 public sealed record SessionSnapshot(PlaybackState State, Receiver? Receiver = null, string Message = "", StreamMetrics? Metrics = null, int TargetLatency = 0, PlaybackDiagnostics? Diagnostics = null, int StreamRate = 0, DeviceVolumeState? DeviceVolume = null, IReadOnlyDictionary<string, DeviceVolumeState>? MemberVolumes = null)
 {
     public bool IsActive => State is PlaybackState.Connecting or PlaybackState.Streaming or PlaybackState.Standby or PlaybackState.Pairing;
@@ -755,6 +759,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private async Task RunStreamAsync(Receiver receiver, long epoch, SessionStartIntent intent, CancellationToken cancellation)
     {
         var attempts = 0;
+        var counterHistory = new PlaybackCounterHistory();
+        var diagnosticAttempt = 0;
         var recoveryHealth = new RecoveryHealth(_clock);
         // Q43 companion record: how many reconnects this playback run had already
         // done when the next attempt started, and the whole fault story (first,
@@ -790,6 +796,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     peers.Add(new { receiver_id = member.Id, host, port = member.Port, codecs = member.Codecs.Select(x => (int)x).ToArray(), profile = PeerProfile(receiver, member, settings) });
                 }
                 await using var connection = factory.Open();
+                ++diagnosticAttempt;
+                counterHistory.End();
                 recoveryHealth.BeginAttempt(hosts.Values);
                 var session = Guid.NewGuid().ToString("N");
                 SetConnection(connection, session);
@@ -936,6 +944,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         if (kind == "streaming")
                         {
+                            counterHistory.Begin(diagnosticAttempt, item.Integer("session_epoch"));
                             recovering = false;
                             AcceptLatency(item);
                             startedAt = Stopwatch.GetTimestamp();
@@ -953,6 +962,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         else if (kind == "standby")
                         {
+                            counterHistory.End();
                             recovering = false;
                             recoveryHealth.ResetStability();
                             lock (_sync) _adaptive.Suspend();
@@ -968,6 +978,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         else if (kind == "resuming")
                         {
+                            counterHistory.End();
                             recoveryHealth.BeginAttempt(hosts.Values);
                             lock (_sync) _adaptive.Resume(_adaptiveInitial);
                             startedAt = 0; deadline = DateTime.UtcNow + _timing.Connect;
@@ -1028,7 +1039,12 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                 log?.Invoke("Session retry budget reset reason=receiver_healthy_60s");
                             }
                             AcceptLatency(item);
-                            lock (_sync) { if (epoch != _generation) continue; _diagnostics = _diagnostics with { Transport = metrics }; }
+                            var history = counterHistory.ObserveTransport(_clock.GetUtcNow(), metrics);
+                            lock (_sync)
+                            {
+                                if (epoch != _generation) continue;
+                                _diagnostics = _diagnostics with { Transport = metrics, CounterDeltaHistory = history ?? _diagnostics.CounterDeltaHistory };
+                            }
                             // One health line per minute in every latency mode; the
                             // adaptive ladder keeps its own line below.
                             if (metrics.SessionUptimeMs is { } reportedUptimeMs && reportedUptimeMs >= 0)
@@ -1064,7 +1080,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         {
                             var parsed = new StreamMetrics(metrics.Number("capture_to_send_p95_ms"), metrics.Number("max_queue_age_ms"), metrics.Integer("underrun_packets"), metrics.Integer("dropped_frames"), metrics.Integer("input_rate") is { } rate ? (int)rate : null,
                                 metrics.Integer("rebinds"), metrics.Integer("silent_probes"), metrics.Integer("rebind_storms"),
-                                metrics.Text("input_format") is { Length: > 0 } format ? format : null, metrics.Boolean("bit_exact"), metrics.Integer("slips"), metrics.Number("slip_interval_s"));
+                                metrics.Text("input_format") is { Length: > 0 } format ? format : null, metrics.Boolean("bit_exact"), metrics.Integer("slips"), metrics.Number("slip_interval_s"))
+                            {
+                                PaddedFrames = metrics.Unsigned("padded_frames"),
+                                FullyPaddedPackets = metrics.Unsigned("fully_padded_packets")
+                            };
+                            if (counterHistory.ObserveCapture(_clock.GetUtcNow(), parsed) is { } history)
+                            {
+                                lock (_sync)
+                                {
+                                    if (epoch != _generation) continue;
+                                    _diagnostics = _diagnostics with { CounterDeltaHistory = history };
+                                }
+                            }
                             var current = Snapshot;
                             // Once per capture format: say out loud what the audio actually
                             // goes through, so a quality report needs no engine log.

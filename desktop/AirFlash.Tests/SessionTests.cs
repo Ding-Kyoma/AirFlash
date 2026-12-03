@@ -590,6 +590,47 @@ public sealed class SessionTests
         Assert.Contains(logs, line => line.Contains("clock_role follow") && line.Contains("alac") && line.Contains("44100 Hz"));
     }
 
+    [Fact]
+    public async Task CustomLatencyCaptureAndTransportDeltasSurviveFaultAndResetOnRetry()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var settings = Settings();
+        settings.LatencyMode = "custom";
+        settings.CustomBufferMs = 150;
+        settings.ForceReconnect = true;
+        await using var controller = new SessionController(new FakeFactory(first, second), new FakeAudio(),
+            timing: Fast, sessionRecords: _ => { });
+        await controller.StartAsync(Pod(), settings);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Equal(150, controller.Snapshot.TargetLatency);
+
+        first.Emit("capture_metrics", metrics: new { underrun_packets = 1 });
+        await Until(() => controller.Snapshot.Metrics?.Underruns == 1);
+        Assert.Null(controller.Snapshot.Metrics!.PaddedFrames);
+        first.Emit("capture_metrics", metrics: new { underrun_packets = 1, padded_frames = 0, fully_padded_packets = 0 });
+        first.Emit("capture_metrics", metrics: new { underrun_packets = 2, padded_frames = 352, fully_padded_packets = 1 });
+        first.EmitData(new { @event = "transport_metrics", session_epoch = 1, skipped_packets = 0 });
+        first.EmitData(new { @event = "transport_metrics", session_epoch = 1, skipped_packets = 2 });
+        await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 2);
+        var deltas = controller.Snapshot.Diagnostics!.CounterDeltaHistory!;
+        Assert.Equal(352UL, deltas[0].Counters!["padded_frames"]);
+        Assert.Equal(1UL, deltas[0].Counters!["fully_padded_packets"]);
+        Assert.Equal(2UL, deltas[1].Counters!["skipped_packets"]);
+        first.EmitData(new { @event = "error", code = "timeline_expired", retryable = true });
+        await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Equal(352UL, controller.Snapshot.Diagnostics!.CaptureBeforeFault?.PaddedFrames);
+        Assert.Null(controller.Snapshot.Metrics);
+        second.Emit("capture_metrics", metrics: new { padded_frames = 900 });
+        second.Emit("capture_metrics", metrics: new { padded_frames = 901 });
+        await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 3);
+        var latest = controller.Snapshot.Diagnostics!.CounterDeltaHistory![2];
+        Assert.Equal(2, latest.Attempt);
+        Assert.Equal(1UL, Assert.Single(latest.Counters!).Value);
+        Assert.Equal(2, deltas.Count);
+    }
+
     private static Receiver Pod(string id = "a") => new(id, id, "127.0.0.1");
     private static AppSettings Settings() => new() { LatencyMode = "normal", AutoConnectOnDiscover = false, ForceReconnect = false, MasterVolume = 10 };
     private static readonly SessionTiming Fast = new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(10));
