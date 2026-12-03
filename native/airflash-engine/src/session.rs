@@ -2989,6 +2989,7 @@ fn send_packets(
     emit_session_summary(&summary, path.as_deref(), emit);
     drop(glow_worker);
     drop(volume_workers);
+    drop(metadata_worker);
     for m in members.iter_mut() {
         m.close();
     }
