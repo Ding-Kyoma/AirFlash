@@ -220,17 +220,41 @@ internal static class UiScrolling
             var barLeft = Bounds(bar, scroll).Left;
             Observe(scroll.ScrollableHeight > 0 && bar.IsVisible && barLeft - Bounds(first, scroll).Right >= 7.5,
                 "receiver cards leave a gutter beside the visible scrollbar", checks, failures);
-            var controls = UiSmoke.Descendants(first).OfType<FrameworkElement>()
-                .Where(element => element.IsVisible && element is Button or Slider).ToArray();
-            Observe(controls.OfType<Button>().Any() && controls.OfType<Slider>().Any()
-                && controls.All(control => control.ActualWidth > 0 && Bounds(control, scroll).Right <= barLeft - 7.5),
-                "receiver playback and volume controls clear the scrollbar", checks, failures);
             Wheel(first, -120); await Pump();
             Observe(scroll.VerticalOffset > 0, "the wheel scrolls the receiver cards", checks, failures);
             scroll.ScrollToBottom(); await Pump();
             var last = Bounds(CardAt(items.Items.Count - 1), viewport);
             Observe(last.Top >= -.5 && last.Bottom <= viewport.ActualHeight + .5,
                 "the last receiver card is fully reachable", checks, failures);
+
+            scroll.ScrollToTop(); await Pump();
+            var receiver = ((ReceiverViewModel)items.Items[0]).Receiver;
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnChanged(SessionSnapshot snapshot)
+            {
+                if (snapshot.State == PlaybackState.Streaming && snapshot.Receiver?.Id == receiver.Id
+                    && snapshot.DeviceVolume?.Available == true) ready.TrySetResult();
+            }
+            app.Session.Changed += OnChanged;
+            try
+            {
+                await app.Session.StartAsync(receiver, app.Settings);
+                await ready.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await Pump();
+                var controls = UiSmoke.Descendants(CardAt(0)).OfType<FrameworkElement>()
+                    .Where(element => element.IsVisible && element is Button or Slider).ToArray();
+                barLeft = Bounds(bar, scroll).Left;
+                Observe(controls.OfType<Button>().Any(button => button.IsEnabled && ReferenceEquals(button.Command, app.StopCommand))
+                    && controls.OfType<Slider>().Any(slider => slider.IsEnabled)
+                    && controls.All(control => control.ActualWidth > 0 && Bounds(control, scroll).Right <= barLeft - 7.5),
+                    "receiver playback and volume controls clear the scrollbar", checks, failures);
+            }
+            finally
+            {
+                app.Session.Changed -= OnChanged;
+                await app.Session.StopAsync();
+                await Pump();
+            }
 
             var previousFilter = items.Items.Filter;
             try
