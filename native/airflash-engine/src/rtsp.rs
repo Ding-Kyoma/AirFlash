@@ -96,6 +96,7 @@ pub struct Connection {
     timeout: Duration,
     unsolicited: VecDeque<Message>,
     close_requested: bool,
+    receiver_ended: Arc<AtomicBool>,
 }
 impl Connection {
     pub fn connect(addr: SocketAddr, cancel: Cancellation) -> Result<Self> {
@@ -120,6 +121,7 @@ impl Connection {
             timeout: Duration::from_secs(4),
             unsolicited: VecDeque::new(),
             close_requested: false,
+            receiver_ended: Arc::default(),
         })
     }
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -264,11 +266,15 @@ impl Connection {
         }
         let body = self.pending[end..end + length].to_vec();
         self.pending.drain(..end + length);
-        Ok(Some(Message {
+        let message = Message {
             first,
             headers,
             body,
-        }))
+        };
+        if message.method() == Some("TEARDOWN") {
+            self.receiver_ended.store(true, Ordering::Release);
+        }
+        Ok(Some(message))
     }
     /// None means idle/incomplete, never EOF. All partial encrypted/plain bytes
     /// stay owned by this connection across polls, including the two-byte prefix.
@@ -303,6 +309,14 @@ impl Connection {
     /// the feedback loop can inspect them without racing SET_PARAMETER.
     pub fn take_unsolicited(&mut self) -> Vec<Message> {
         self.unsolicited.drain(..).collect()
+    }
+    /// Every control reader in a playback group contributes to the same final
+    /// shutdown decision. Preserve a request already parsed during setup.
+    pub(crate) fn share_receiver_end(&mut self, ended: &Arc<AtomicBool>) {
+        if self.receiver_ended.load(Ordering::Acquire) {
+            ended.store(true, Ordering::Release);
+        }
+        self.receiver_ended = ended.clone();
     }
     /// The peer asked for `Connection: close` on some message. Read-and-clear so
     /// one header is reported once.
@@ -388,6 +402,9 @@ impl Connection {
     pub fn finish_session(&mut self, uri: &str) -> Result<()> {
         if self.poisoned {
             return Err(WireError::Poisoned.into());
+        }
+        if self.receiver_ended.load(Ordering::Acquire) {
+            return Ok(());
         }
         let cancellation = std::mem::take(&mut self.cancel);
         let timeout = std::mem::replace(&mut self.timeout, Duration::from_millis(300));
