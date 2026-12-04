@@ -119,7 +119,12 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         && sample.ArtworkGeneration == _artworkGeneration && ReferenceEquals(_nowPlaying, sample);
     private readonly SemaphoreSlim _audioWriter = new(1, 1);
     private readonly SemaphoreSlim _diagnosticWriter = new(1, 1);
-    private TaskCompletionSource<JsonElement?>? _diagnosticReply;
+    private sealed record DiagnosticRequest(string Id, ICorrelatedEngineConnection Connection, string Session, long Owner,
+        TaskCompletionSource<JsonElement?> Reply);
+    private DiagnosticRequest? _diagnosticReply;
+    private long? _diagnosticEpoch;
+    private bool _diagnosticsSupported;
+    private bool _diagnosticStreaming;
     private JsonElement? _lastDiagnostic;
     private NowPlaying? _nowPlaying;
     private readonly object _sync = new();
@@ -772,20 +777,29 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     public async Task<JsonElement?> DiagnosticSnapshotAsync(CancellationToken cancellation = default)
     {
         await _diagnosticWriter.WaitAsync(cancellation).ConfigureAwait(false);
-        TaskCompletionSource<JsonElement?>? reply = null;
+        DiagnosticRequest? request = null;
         try
         {
-            IEngineConnection? connection; string? session;
-            lock (_sync)
-            {
-                connection = _connection; session = _sessionId;
-                if (connection is null || session is null || !_transportStreaming) return _lastDiagnostic;
-                reply = _diagnosticReply = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            }
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             timeout.CancelAfter(TimeSpan.FromSeconds(5));
-            await connection.SendAsync(session, "diag_summary", null, timeout.Token).ConfigureAwait(false);
-            return await reply.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+            lock (_sync)
+            {
+                if (!_snapshot.IsActive) return _lastDiagnostic;
+                if (!_diagnosticStreaming || !_diagnosticsSupported || _connection is not ICorrelatedEngineConnection connection
+                    || _sessionId is not { } session || !_transportStreaming || _snapshot.State != PlaybackState.Streaming)
+                    return null;
+                request = _diagnosticReply = new(Guid.NewGuid().ToString("N"), connection, session, _generation,
+                    new(TaskCreationOptions.RunContinuationsAsynchronously));
+            }
+            await request.Connection.SendCorrelatedAsync(request.Id, request.Session, "diag_summary", null, timeout.Token).ConfigureAwait(false);
+            var reply = await request.Reply.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+            lock (_sync)
+            {
+                if (reply is not { } item || timeout.IsCancellationRequested || !DiagnosticRequestCurrentLocked(request)
+                    || !DiagnosticEpochMatchesLocked(item)) return null;
+                _lastDiagnostic = item;
+                return item;
+            }
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException)
         {
@@ -793,9 +807,37 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         }
         finally
         {
-            lock (_sync) { if (ReferenceEquals(_diagnosticReply, reply)) _diagnosticReply = null; }
+            lock (_sync) { if (ReferenceEquals(_diagnosticReply, request)) _diagnosticReply = null; }
             _diagnosticWriter.Release();
         }
+    }
+
+    private bool DiagnosticRequestCurrentLocked(DiagnosticRequest request) =>
+        ReferenceEquals(_diagnosticReply, request) && _generation == request.Owner
+        && ReferenceEquals(_connection, request.Connection) && _sessionId == request.Session
+        && _diagnosticStreaming && _transportStreaming && _snapshot.State == PlaybackState.Streaming && _lifetime?.IsCancellationRequested == false;
+
+    private bool DiagnosticEpochMatchesLocked(JsonElement item)
+    {
+        if (!item.TryGetProperty("session", out var summary) || summary.ValueKind != JsonValueKind.Object) return false;
+        var epoch = summary.Integer("session_epoch");
+        if (summary.TryGetProperty("session_epoch", out var value) && value.ValueKind != JsonValueKind.Null && epoch is not > 0) return false;
+        return _diagnosticEpoch is null || epoch == _diagnosticEpoch;
+    }
+
+    private void EndDiagnosticRequestLocked()
+    {
+        _diagnosticReply?.Reply.TrySetResult(null);
+        _diagnosticReply = null;
+        _diagnosticEpoch = null;
+    }
+
+    private void ObserveDiagnosticEpochLocked(long? epoch)
+    {
+        if (epoch is not > 0 || epoch == _diagnosticEpoch || epoch < _diagnosticEpoch) return;
+        if (_diagnosticEpoch is not null) EndDiagnosticRequestLocked();
+        _diagnosticEpoch = epoch;
+        _lastDiagnostic = null;
     }
     private int _adaptiveBase;
     private int _adaptiveInitial;
@@ -867,6 +909,10 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             lock (_sync)
             {
                 if (epoch != _generation || _receiver is null) return;
+                EndDiagnosticRequestLocked();
+                _diagnosticStreaming = false;
+                _diagnosticsSupported = false;
+                _lastDiagnostic = null;
                 if (attempts > 0) _receiver = RestartReceiver(_receiver, _settings);
                 receiver = _receiver;
             }
@@ -906,6 +952,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         if (epoch == _generation)
                         {
                             _soundGlowSupported = EngineHandshake.HasCapability(hello, "sound_glow_test");
+                            _diagnosticsSupported = EngineHandshake.HasCapability(hello, "diagnostics");
                             _playerArtworkSupported = EngineHandshake.HasCapability(hello, "player_artwork");
                         }
                     }
@@ -1001,9 +1048,28 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         {
                             lock (_sync)
                             {
+                                if (_diagnosticReply is { } pending && DiagnosticRequestCurrentLocked(pending)
+                                    && item.Text("id") == pending.Id)
+                                    pending.Reply.TrySetResult(DiagnosticEpochMatchesLocked(item) ? item.Clone() : null);
+                            }
+                        }
+                        if (kind == "streaming" || kind == "transport_metrics" && startedAt != 0)
+                        {
+                            lock (_sync)
+                            {
                                 if (epoch != _generation) continue;
-                                _lastDiagnostic = item.Clone();
-                                _diagnosticReply?.TrySetResult(_lastDiagnostic);
+                                if (kind == "streaming") _diagnosticStreaming = true;
+                                if (_diagnosticStreaming) ObserveDiagnosticEpochLocked(item.Integer("session_epoch"));
+                            }
+                        }
+                        else if (kind is "standby" or "resuming")
+                        {
+                            lock (_sync)
+                            {
+                                if (epoch != _generation) continue;
+                                _diagnosticStreaming = false;
+                                EndDiagnosticRequestLocked();
+                                _lastDiagnostic = null;
                             }
                         }
                         if (kind == "negotiated")
@@ -1197,8 +1263,15 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 }
                 finally
                 {
+                    lock (_sync)
+                    {
+                        if (ReferenceEquals(connection, _connection))
+                        {
+                            _diagnosticStreaming = false;
+                            EndDiagnosticRequestLocked();
+                        }
+                    }
                     ClearConnection(connection);
-                    lock (_sync) { _diagnosticReply?.TrySetResult(null); }
                     await RequestStopAsync(connection, session).ConfigureAwait(false);
                     // One desktop row per IPC session, written before the catch
                     // decides whether to reconnect: the engine's row for this
