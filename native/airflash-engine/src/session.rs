@@ -2787,7 +2787,7 @@ fn send_packets(
                 let snapshot = transport_metrics(
                     members,
                     &schedule,
-                    &telemetry,
+                    &mut telemetry,
                     common_latency,
                     live.map(crate::live::Loopback::depth),
                     ptp,
@@ -2938,7 +2938,7 @@ fn send_packets(
     let snapshot = transport_metrics(
         members,
         &schedule,
-        &telemetry,
+        &mut telemetry,
         common_latency,
         live.map(crate::live::Loopback::depth),
         ptp,
@@ -3404,12 +3404,13 @@ fn capture_metrics_report(
 fn transport_metrics(
     members: &[Member],
     schedule: &MediaSchedule,
-    telemetry: &crate::telemetry::SessionTelemetry,
+    telemetry: &mut crate::telemetry::SessionTelemetry,
     playout: Duration,
     queue: Option<(usize, usize)>,
     ptp: Option<&PtpMaster>,
     lead: &LiveLead,
 ) -> Json {
+    telemetry.events_dropped = members.iter().map(|m| m.health.commands_dropped()).sum();
     let mut snapshot = telemetry.snapshot();
     if let Json::Object(ref mut fields) = snapshot {
         fields.insert("event".into(), json!("transport_metrics"));
@@ -3863,6 +3864,42 @@ mod tests {
         assert_eq!(options.peers[0].profile.latency_ms, Some(120));
     }
     #[test]
+    fn transport_metrics_count_dropped_commands_across_member_inboxes() {
+        let (left, _left_receiver, left_server) = local_member();
+        let (right, _right_receiver, right_server) = local_member();
+        let members = [left, right];
+        let schedule = MediaSchedule::new(Instant::now(), 44_100);
+        let mut telemetry = crate::telemetry::SessionTelemetry::new();
+        let mut report = || {
+            transport_metrics(
+                &members,
+                &schedule,
+                &mut telemetry,
+                Duration::from_millis(200),
+                None,
+                None,
+                &LiveLead::default(),
+            )
+        };
+        assert_eq!(report()["events_dropped"], 0);
+        for (member, count) in members.iter().zip([35, 33]) {
+            for _ in 0..count {
+                member.health.push_command_for_test(crate::events::ParsedEvent {
+                    commands: vec![crate::events::RemoteCommand::Pause],
+                    ..Default::default()
+                });
+            }
+        }
+        assert_eq!(report()["events_dropped"], 4);
+        for member in &members {
+            assert_eq!(member.health.commands().len(), 32);
+        }
+        assert_eq!(report()["events_dropped"], 4);
+        drop(members);
+        left_server.join().unwrap();
+        right_server.join().unwrap();
+    }
+    #[test]
     fn alignment_guard_is_not_mistaken_for_an_adaptive_ladder_step() {
         let (mut member, _receiver, server) = local_member();
         member
@@ -3871,7 +3908,7 @@ mod tests {
         member.peer.profile.sync_offset_ms = -80;
         let mut schedule = MediaSchedule::new(Instant::now(), 44_100);
         schedule.add_shift(20);
-        let telemetry = crate::telemetry::SessionTelemetry::new();
+        let mut telemetry = crate::telemetry::SessionTelemetry::new();
         let lead = LiveLead {
             sequence: 1,
             requested_ms: 20,
@@ -3882,7 +3919,7 @@ mod tests {
         let snapshot = transport_metrics(
             &members,
             &schedule,
-            &telemetry,
+            &mut telemetry,
             Duration::from_millis(200),
             None,
             None,
