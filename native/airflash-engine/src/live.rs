@@ -667,6 +667,10 @@ struct Format {
     rate: u32,
 }
 impl Format {
+    fn is_pcm16(self) -> bool {
+        self.tag == 1 && self.bits == 16
+    }
+
     /// Human-readable capture format for telemetry (`pcm16/44100/2ch`).
     fn label(&self) -> String {
         let kind = match (self.tag, self.bits) {
@@ -1137,7 +1141,7 @@ impl Pipeline {
             chunk,
             stream_rate,
             input_rate: format.rate,
-            source_is_pcm16: format.tag == 1 && format.bits == 16,
+            source_is_pcm16: format.is_pcm16(),
             debt: 0.0,
             slips: 0,
             started: Instant::now(),
@@ -1161,6 +1165,17 @@ impl Pipeline {
             2,
         )?)
     }
+    fn rebind(&mut self, mixer: &mut Mixer, format: Format, bit_exact: bool) -> Result<()> {
+        if format.rate != mixer.rate {
+            *self = Self::new(self.stream_rate, format, bit_exact)?;
+            *mixer = Mixer::new(format.rate);
+        } else {
+            // A reopened endpoint can switch between integer and float at the same rate.
+            self.source_is_pcm16 = format.is_pcm16();
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.inputs[0].clear();
         self.inputs[1].clear();
@@ -1732,10 +1747,7 @@ fn capture(
                         "capture stream formats differ"
                     );
                     format = new_format;
-                    if new_format.rate != mixer.rate {
-                        pipeline = Pipeline::new(stream_rate, new_format, bit_exact)?;
-                        mixer = Mixer::new(new_format.rate);
-                    }
+                    pipeline.rebind(&mut mixer, new_format, bit_exact)?;
                     bindings = new_bindings;
                     budget.succeeded();
                     let count = bindings.len() as u32;
@@ -2646,6 +2658,65 @@ pub(crate) mod tests {
         let (pcm, _) = source.packet(1.0).unwrap();
         assert_eq!(pcm, expected, "16-bit codes must survive unchanged");
         assert_eq!(source.metrics().slips, 0);
+    }
+
+    #[test]
+    fn same_rate_rebind_uses_the_reopened_sample_format_for_quantization() {
+        let rate = crate::rtp::RATE;
+        let pcm16 = Format {
+            rate,
+            channels: 2,
+            tag: 1,
+            bits: 16,
+        };
+        let float = Format {
+            tag: 3,
+            bits: 32,
+            ..pcm16
+        };
+        for (old, reopened) in [(pcm16, float), (float, pcm16)] {
+            let source = source();
+            let mut pipeline = Pipeline::new(rate, old, true).unwrap();
+            let mut mixer = Mixer::new(rate);
+            clear_pipeline(&mut pipeline, Some(&mut mixer));
+            pipeline.rebind(&mut mixer, reopened, true).unwrap();
+            let input = direct(pipeline.chunk);
+            for i in 0..pipeline.chunk {
+                pipeline.push(
+                    i as u64 * 1_000_000_000 / u64::from(rate),
+                    input[0][i],
+                    input[1][i],
+                );
+            }
+            {
+                let mut state = source.state.lock().unwrap();
+                for _ in 0..rate / 200 + 2 {
+                    state.splice.frame([0.0; 2], 1.0, false);
+                }
+            }
+            pipeline
+                .pump(
+                    &source.state,
+                    &source.servo,
+                    &source.drift,
+                    &mut crate::servo::QueueRegulator::default(),
+                    &mut Instant::now(),
+                )
+                .unwrap();
+            let (packet, _) = source.packet(1.0).unwrap();
+            let dithered = source.state.lock().unwrap().quantizer.dither_frames();
+            if reopened.is_pcm16() {
+                assert_eq!(dithered, 0);
+                let expected: Vec<_> = stereo(&input, FRAMES)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|sample| crate::continuity::Quantizer::exact(sample).to_be_bytes())
+                    .collect();
+                assert_eq!(packet, expected);
+            } else {
+                assert_eq!(dithered, (FRAMES * 2) as u64);
+            }
+        }
     }
 
     #[test]
