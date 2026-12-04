@@ -1773,7 +1773,7 @@ fn run_live(
             if !standby.should_resume(live.last_audio(), at) {
                 live.discard_stale();
                 if Instant::now() >= next_metrics {
-                    emit(json!({"event":"capture_metrics","metrics":live.metrics()}));
+                    emit(json!({"event":"capture_metrics","metrics":live.capture_metrics_report()}));
                     next_metrics = Instant::now() + Duration::from_secs(1);
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -2273,7 +2273,7 @@ fn send_packets(
     if let Some(reason) = reset_before {
         telemetry.record_timeline_reset(reason);
     }
-    let mut capture_baseline: Option<crate::live::Metrics> = None;
+    let mut capture_baseline: Option<crate::live::CaptureMetricsReport> = None;
     for member in members.iter_mut() {
         member.start_feedback(start)?;
     }
@@ -2782,8 +2782,7 @@ fn send_packets(
                     emit(clock_status(timer, &hosts, "streaming"));
                 }
                 if let Some(source) = &live {
-                    sample_capture(source, &mut capture_baseline, &mut telemetry);
-                    emit(json!({"event":"capture_metrics","metrics":source.metrics()}));
+                    emit(capture_metrics_report(source, &mut capture_baseline, &mut telemetry));
                 }
                 let snapshot = transport_metrics(
                     members,
@@ -2929,8 +2928,7 @@ fn send_packets(
         Ok(())
     };
     if let Some(source) = &live {
-        sample_capture(source, &mut capture_baseline, &mut telemetry);
-        emit(json!({"event":"capture_metrics","metrics":source.metrics()}));
+        emit(capture_metrics_report(source, &mut capture_baseline, &mut telemetry));
     }
     for member in members.iter() {
         for notice in member.health.notices() {
@@ -3358,13 +3356,15 @@ fn emit_capture_warnings(source: &crate::live::Loopback, emit: &impl Fn(Json)) {
     }
 }
 
-fn sample_capture(
+fn capture_metrics_report(
     source: &crate::live::Loopback,
-    baseline: &mut Option<crate::live::Metrics>,
+    baseline: &mut Option<crate::live::CaptureMetricsReport>,
     telemetry: &mut crate::telemetry::SessionTelemetry,
-) {
-    let metrics = source.metrics();
+) -> Json {
+    let snapshot = source.capture_metrics_report();
+    let metrics = &snapshot.metrics;
     if let Some(previous) = baseline {
+        let previous = &previous.metrics;
         telemetry.input_drops += metrics
             .dropped_frames
             .saturating_sub(previous.dropped_frames);
@@ -3396,7 +3396,9 @@ fn sample_capture(
             }
         }
     }
-    *baseline = Some(metrics);
+    let report = json!({"event":"capture_metrics","metrics":snapshot});
+    *baseline = Some(snapshot);
+    report
 }
 
 fn transport_metrics(
@@ -6322,6 +6324,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn capture_metrics_report_matches_the_aggregation_snapshot() {
+        let source = crate::live::tests::source();
+        let mut baseline = None;
+        let mut telemetry = crate::telemetry::SessionTelemetry::new();
+        let initial = capture_metrics_report(&source, &mut baseline, &mut telemetry);
+        assert_eq!(
+            initial["metrics"],
+            serde_json::to_value(baseline.as_ref().unwrap()).unwrap()
+        );
+
+        source.packet(0.0).unwrap();
+        let event = capture_metrics_report(&source, &mut baseline, &mut telemetry);
+        assert_eq!(telemetry.underruns_idle, 1);
+        assert_eq!(telemetry.underruns_active, 0);
+        // Further capture must not change the event or the baseline for this interval.
+        source.packet(0.0).unwrap();
+        assert_eq!(event["event"], "capture_metrics");
+        assert_eq!(event["metrics"]["underrun_packets"], 1);
+        assert_eq!(source.metrics().underrun_packets, 2);
+        assert_eq!(
+            event["metrics"],
+            serde_json::to_value(baseline.as_ref().unwrap()).unwrap()
+        );
+
+        let final_sample = capture_metrics_report(&source, &mut baseline, &mut telemetry);
+        assert_eq!(telemetry.underruns_idle, 2);
+        assert_eq!(final_sample["metrics"]["underrun_packets"], 2);
+        assert_eq!(
+            final_sample["metrics"],
+            serde_json::to_value(baseline.as_ref().unwrap()).unwrap()
+        );
+    }
     #[test]
     fn session_summary_copies_every_number_from_its_existing_counter() {
         let options = summary_options("abc", "software_stereo", 0);

@@ -131,6 +131,22 @@ pub struct Metrics {
     #[serde(default)]
     pub debt_frames: f64,
 }
+#[derive(Clone, Copy, Default, Serialize)]
+struct CapturePadding {
+    /// Missing capture frame slots at the output rate, before equalization.
+    padded_frames: u64,
+    /// Shared pulls missing every capture slot, excluding scheduled silence.
+    fully_padded_packets: u64,
+}
+
+/// JSONL snapshot from an active capture worker.
+#[derive(Serialize)]
+pub(crate) struct CaptureMetricsReport {
+    #[serde(flatten)]
+    pub(crate) metrics: Metrics,
+    #[serde(flatten)]
+    padding: CapturePadding,
+}
 /// A `{"event":"warning"}`-shaped state change raised by the capture thread.
 /// The session owns the JSON framing because the capture thread has no emitter.
 #[derive(Clone, Debug)]
@@ -222,6 +238,7 @@ struct State {
     error: Option<String>,
     ended: bool,
     metrics: Metrics,
+    padding: CapturePadding,
     ages: VecDeque<f64>,
     warnings: VecDeque<CaptureWarning>,
     /// Opt-in raw PCM tap for bit-exactness proofs.
@@ -329,6 +346,7 @@ impl Loopback {
             error: None,
             ended: false,
             metrics: Metrics::default(),
+            padding: CapturePadding::default(),
             ages: VecDeque::with_capacity(4000),
             warnings: VecDeque::new(),
             dump: DumpWriter::from_env(rate),
@@ -427,7 +445,7 @@ impl Loopback {
         let mut out = Vec::with_capacity(FRAMES * 4);
         let mut marker = None;
         let now = qpc_ns();
-        let mut underrun = false;
+        let mut padded = 0;
         if s.boundary_pending {
             s.splice.boundary();
             s.boundary_pending = false;
@@ -441,7 +459,7 @@ impl Loopback {
             } {
                 f
             } else {
-                underrun |= !force_silence;
+                padded += u64::from(!force_silence);
                 if force_silence {
                     s.metrics.scheduled_silence_frames += 1;
                 }
@@ -483,8 +501,12 @@ impl Loopback {
         if let Some(dump) = &mut s.dump {
             dump.write(&out);
         }
-        if underrun {
+        if padded != 0 {
             s.metrics.underrun_packets += 1;
+            s.padding.padded_frames = s.padding.padded_frames.saturating_add(padded);
+            if padded == FRAMES as u64 {
+                s.padding.fully_padded_packets = s.padding.fully_padded_packets.saturating_add(1);
+            }
         }
         s.metrics.transition_count = s.splice.transitions;
         Ok((out, marker))
@@ -515,12 +537,23 @@ impl Loopback {
         (s.frames.len(), s.capacity)
     }
     pub fn metrics(&self) -> Metrics {
-        let s = self.state.lock().unwrap();
-        let mut metrics = s.metrics.clone();
-        let mut ages: Vec<_> = s.ages.iter().copied().collect();
+        self.capture_metrics_report().metrics
+    }
+
+    pub(crate) fn capture_metrics_report(&self) -> CaptureMetricsReport {
+        let (mut report, mut ages) = {
+            let s = self.state.lock().unwrap();
+            (
+                CaptureMetricsReport {
+                    metrics: s.metrics.clone(),
+                    padding: s.padding,
+                },
+                s.ages.iter().copied().collect::<Vec<_>>(),
+            )
+        };
         ages.sort_by(f64::total_cmp);
-        metrics.capture_to_send_p95_ms = ages.get(ages.len() * 95 / 100).copied();
-        metrics
+        report.metrics.capture_to_send_p95_ms = ages.get(ages.len() * 95 / 100).copied();
+        report
     }
 }
 impl Drop for Loopback {
@@ -2084,26 +2117,24 @@ pub(crate) mod tests {
         );
     }
     const CAPACITY: usize = crate::rtp::RATE as usize * 60 / 1000;
-    const TARGET: usize = crate::rtp::RATE as usize * 20 / 1000;
     pub(crate) fn source() -> Loopback {
-        let equalizer_control =
-            crate::equalizer::Control::new(crate::equalizer::Settings::default(), crate::rtp::RATE)
-                .unwrap();
+        source_with(crate::rtp::RATE, crate::equalizer::Settings::default())
+    }
+    fn source_with(rate: u32, settings: crate::equalizer::Settings) -> Loopback {
+        let equalizer_control = crate::equalizer::Control::new(settings, rate).unwrap();
         Loopback {
             state: Arc::new(Mutex::new(State {
-                splice: crate::continuity::Splice::new(crate::rtp::RATE),
+                splice: crate::continuity::Splice::new(rate),
                 quantizer: crate::continuity::Quantizer::new(),
                 boundary_pending: false,
-                equalizer: crate::equalizer::Processor::new(
-                    equalizer_control.initial(),
-                    crate::rtp::RATE,
-                ),
+                equalizer: crate::equalizer::Processor::new(equalizer_control.initial(), rate),
                 frames: VecDeque::new(),
-                capacity: CAPACITY,
-                target: TARGET,
+                capacity: rate as usize * 60 / 1000,
+                target: rate as usize * 20 / 1000,
                 error: None,
                 ended: false,
                 metrics: Metrics::default(),
+                padding: CapturePadding::default(),
                 ages: VecDeque::new(),
                 warnings: VecDeque::new(),
                 dump: None,
@@ -2112,10 +2143,39 @@ pub(crate) mod tests {
             servo: Arc::new(Mutex::new(crate::servo::LatenessServo::default())),
             drift: Arc::new(Mutex::new(crate::servo::DriftEstimator::new(
                 Duration::from_secs(30),
-                crate::rtp::RATE as f64,
+                f64::from(rate),
             ))),
             worker: None,
             equalizer_control,
+        }
+    }
+    #[test]
+    fn metrics_snapshot_keeps_percentile_and_capture_history_unchanged() {
+        for (ages, expected) in [
+            (Vec::new(), None),
+            (vec![7.5], Some(7.5)),
+            ((0..20).rev().map(f64::from).collect(), Some(19.0)),
+            ((0..100).rev().map(f64::from).collect(), Some(95.0)),
+        ] {
+            let source = source();
+            let stored;
+            {
+                let mut state = source.state.lock().unwrap();
+                state.ages.extend(ages.iter().copied());
+                state.metrics.capture_frames = 23;
+                state.metrics.dropped_frames = 4;
+                state.metrics.capture_to_send_p95_ms = Some(-1.0);
+                stored = serde_json::to_value(&state.metrics).unwrap();
+            }
+
+            let snapshot = source.metrics();
+            assert_eq!(snapshot.capture_to_send_p95_ms, expected);
+            let mut expected_snapshot = stored.clone();
+            expected_snapshot["capture_to_send_p95_ms"] = serde_json::json!(expected);
+            assert_eq!(serde_json::to_value(snapshot).unwrap(), expected_snapshot);
+            let state = source.state.lock().unwrap();
+            assert_eq!(state.ages.iter().copied().collect::<Vec<_>>(), ages);
+            assert_eq!(serde_json::to_value(&state.metrics).unwrap(), stored);
         }
     }
     #[test]
@@ -2152,6 +2212,253 @@ pub(crate) mod tests {
         assert_eq!(source.last_audio(), activity);
         source.discard_stale();
         assert_eq!(source.last_audio(), activity);
+    }
+    fn enqueue(source: &Loopback, count: usize, sample: f32) {
+        let mut state = source.state.lock().unwrap();
+        let qpc = qpc_ns();
+        for _ in 0..count {
+            state.push_frame(Frame {
+                left: sample,
+                right: sample,
+                qpc,
+                clean: false,
+            });
+        }
+    }
+    #[test]
+    fn padding_counts_missing_output_frames_at_both_rates() {
+        for rate in [44100, 48000] {
+            for count in [0, FRAMES - 1, FRAMES] {
+                let source = source_with(rate, crate::equalizer::Settings::default());
+                enqueue(&source, count, 0.01);
+                let (packet, marker) = source.packet(0.1).unwrap();
+                assert_eq!(packet.len(), FRAMES * 4);
+                assert_eq!(marker.is_some(), count > 0);
+                let report = source.capture_metrics_report();
+                assert_eq!(report.padding.padded_frames, (FRAMES - count) as u64);
+                assert_eq!(
+                    report.padding.fully_padded_packets,
+                    if count == 0 { 1 } else { 0 }
+                );
+                assert_eq!(
+                    report.metrics.underrun_packets,
+                    if count < FRAMES { 1 } else { 0 }
+                );
+                assert!(source.state.lock().unwrap().frames.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn padding_accumulates_across_missing_and_resumed_capture_without_input_rate_math() {
+        for rate in [44100, 48000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            {
+                let mut state = source.state.lock().unwrap();
+                state.metrics.input_rate = 96000;
+                state.metrics.capture_frames = 100_000;
+            }
+            enqueue(&source, FRAMES - 1, 0.01);
+            assert!(source.packet(0.1).unwrap().0.iter().any(|byte| *byte != 0));
+            assert_eq!(source.capture_metrics_report().padding.padded_frames, 1);
+            source.packet(0.1).unwrap();
+            let before_resume = source.capture_metrics_report();
+            enqueue(&source, FRAMES, 0.01);
+            assert!(source.packet(0.1).unwrap().0.iter().any(|byte| *byte != 0));
+            let after_resume = source.capture_metrics_report();
+            assert_eq!(after_resume.padding.padded_frames, FRAMES as u64 + 1);
+            assert_eq!(after_resume.padding.fully_padded_packets, 1);
+            assert_eq!(after_resume.metrics.underrun_packets, 2);
+            assert_eq!(
+                after_resume.padding.padded_frames,
+                before_resume.padding.padded_frames
+            );
+            assert_eq!(
+                after_resume.padding.fully_padded_packets,
+                before_resume.padding.fully_padded_packets
+            );
+            assert_eq!(after_resume.metrics.input_rate, 96000);
+            assert_eq!(after_resume.metrics.capture_frames, 100_000);
+        }
+    }
+    #[test]
+    fn captured_silence_and_zero_gain_are_not_padding() {
+        for rate in [44100, 48000] {
+            for (sample, gain) in [(0.0, 0.1), (0.5, 0.0)] {
+                let source = source_with(rate, crate::equalizer::Settings::default());
+                enqueue(&source, FRAMES, sample);
+                let (packet, marker) = source.packet(gain).unwrap();
+                assert!(packet.iter().all(|byte| *byte == 0));
+                assert_eq!(marker.is_some(), sample > 0.004);
+                let report = source.capture_metrics_report();
+                assert_eq!(report.padding.padded_frames, 0);
+                assert_eq!(report.padding.fully_padded_packets, 0);
+                assert_eq!(report.metrics.underrun_packets, 0);
+            }
+        }
+    }
+    #[test]
+    fn fully_padded_input_can_have_an_equalizer_tail_without_an_audio_marker() {
+        for rate in [44100, 48000] {
+            let mut settings = crate::equalizer::Settings {
+                enabled: true,
+                ..Default::default()
+            };
+            settings.band_gains_db[0] = 12.0;
+            let source = source_with(rate, settings);
+            enqueue(&source, 1, 0.5);
+            assert!(source.packet(1.0).unwrap().1.is_some());
+            let last_audio = source.metrics().last_audio_qpc_ns;
+            let (tail, marker) = source.packet(1.0).unwrap();
+            assert!(tail.iter().any(|byte| *byte != 0));
+            assert!(marker.is_none());
+            let report = source.capture_metrics_report();
+            assert_eq!(report.padding.padded_frames, FRAMES as u64 * 2 - 1);
+            assert_eq!(report.padding.fully_padded_packets, 1);
+            assert_eq!(report.metrics.underrun_packets, 2);
+            assert_eq!(report.metrics.last_audio_qpc_ns, last_audio);
+        }
+    }
+    #[test]
+    fn padding_counters_saturate_and_serialize_without_wrapping_or_counting_reads() {
+        for rate in [44100, 48000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            {
+                let mut state = source.state.lock().unwrap();
+                state.padding.padded_frames = u64::MAX - 100;
+                state.padding.fully_padded_packets = u64::MAX - 1;
+            }
+            source.packet(0.1).unwrap();
+            source.packet(0.1).unwrap();
+            for _ in 0..2 {
+                let report = source.capture_metrics_report();
+                assert_eq!(report.padding.padded_frames, u64::MAX);
+                assert_eq!(report.padding.fully_padded_packets, u64::MAX);
+                assert_eq!(report.metrics.underrun_packets, 2);
+                let event = serde_json::json!({ "event": "capture_metrics", "metrics": report });
+                let wire = serde_json::to_vec(&event).unwrap();
+                let received: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+                assert_eq!(
+                    received["metrics"]["padded_frames"].as_u64(),
+                    Some(u64::MAX)
+                );
+                assert_eq!(
+                    received["metrics"]["fully_padded_packets"].as_u64(),
+                    Some(u64::MAX)
+                );
+                assert_eq!(received["metrics"]["underrun_packets"].as_u64(), Some(2));
+            }
+        }
+    }
+    #[test]
+    fn capture_error_preserves_padding_snapshot_and_a_fresh_attempt_starts_at_zero() {
+        for rate in [44100, 48000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            source.packet(0.1).unwrap();
+            let before_fault = source.capture_metrics_report();
+            enqueue(&source, 1, 0.01);
+            source.state.lock().unwrap().error = Some("synthetic capture failure".into());
+            assert!(source.packet(0.1).is_err());
+            let after_fault = source.capture_metrics_report();
+            assert_eq!(
+                after_fault.padding.padded_frames,
+                before_fault.padding.padded_frames
+            );
+            assert_eq!(
+                after_fault.padding.fully_padded_packets,
+                before_fault.padding.fully_padded_packets
+            );
+            assert_eq!(
+                after_fault.metrics.underrun_packets,
+                before_fault.metrics.underrun_packets
+            );
+            assert_eq!(source.state.lock().unwrap().frames.len(), 1);
+            let fresh = source_with(rate, crate::equalizer::Settings::default());
+            assert_eq!(fresh.capture_metrics_report().padding.padded_frames, 0);
+            assert_eq!(
+                fresh.capture_metrics_report().padding.fully_padded_packets,
+                0
+            );
+            assert_eq!(fresh.metrics().underrun_packets, 0);
+            assert_eq!(before_fault.padding.padded_frames, FRAMES as u64);
+            assert_eq!(before_fault.padding.fully_padded_packets, 1);
+        }
+    }
+    #[test]
+    fn scheduled_warmup_and_final_fade_are_not_missing_capture() {
+        for rate in [44100, 48000] {
+            for count in [0, FRAMES - 1, FRAMES] {
+                let source = source_with(rate, crate::equalizer::Settings::default());
+                enqueue(&source, count, 0.01);
+                for gain in [0.1, 0.0] {
+                    source.silence_packet(gain).unwrap();
+                    let report = source.capture_metrics_report();
+                    assert_eq!(report.padding.padded_frames, 0);
+                    assert_eq!(report.padding.fully_padded_packets, 0);
+                    assert_eq!(report.metrics.underrun_packets, 0);
+                    assert_eq!(source.state.lock().unwrap().frames.len(), count);
+                }
+                assert_eq!(
+                    source.metrics().scheduled_silence_frames,
+                    (FRAMES * 2) as u64
+                );
+                assert_eq!(source.metrics().silence_pad_frames, (FRAMES * 2) as u64);
+                source.packet(0.1).unwrap();
+                assert_eq!(
+                    source.capture_metrics_report().padding.padded_frames,
+                    (FRAMES - count) as u64
+                );
+                assert_eq!(
+                    source.capture_metrics_report().padding.fully_padded_packets,
+                    if count == 0 { 1 } else { 0 }
+                );
+                assert_eq!(
+                    source.metrics().scheduled_silence_frames,
+                    (FRAMES * 2) as u64
+                );
+            }
+        }
+    }
+    #[test]
+    fn stereo_channel_fanout_does_not_count_another_capture_pull() {
+        for rate in [44100, 48000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            let (pcm, _) = source.packet(0.1).unwrap();
+            for channel in [
+                crate::profile::Channel::Left,
+                crate::profile::Channel::Right,
+            ] {
+                assert_eq!(channel.map(&pcm).len(), FRAMES * 4);
+            }
+            let report = source.capture_metrics_report();
+            assert_eq!(report.padding.padded_frames, FRAMES as u64);
+            assert_eq!(report.padding.fully_padded_packets, 1);
+            assert_eq!(report.metrics.underrun_packets, 1);
+            // Paused standby/discard operations retain this capture worker. A new
+            // application capture creates another Loopback with fresh counters.
+            source.discard_stale();
+            assert_eq!(
+                source.capture_metrics_report().padding.padded_frames,
+                FRAMES as u64
+            );
+            let fresh = source_with(rate, crate::equalizer::Settings::default());
+            assert_eq!(fresh.capture_metrics_report().padding.padded_frames, 0);
+            assert_eq!(
+                fresh.capture_metrics_report().padding.fully_padded_packets,
+                0
+            );
+        }
+    }
+    #[test]
+    fn waiting_without_a_worker_does_not_report_measured_zero_padding() {
+        let waiting = serde_json::json!(Metrics::default());
+        assert!(waiting.get("padded_frames").is_none());
+        assert!(waiting.get("fully_padded_packets").is_none());
+        assert_eq!(waiting["underrun_packets"].as_u64(), Some(0));
+        let source = source();
+        assert_eq!(serde_json::json!(source.metrics()), waiting);
+        let active = serde_json::json!(source.capture_metrics_report());
+        assert_eq!(active["padded_frames"].as_u64(), Some(0));
+        assert_eq!(active["fully_padded_packets"].as_u64(), Some(0));
     }
     #[test]
     fn underrun_pads_silence_and_can_resume_audio() {
