@@ -23,7 +23,16 @@ public sealed record Receiver(string Id, string Name, string Address, int Port =
     public int SyncOffsetMs { get; init; }
     public string[] Aliases { get; init; } = [];
     public bool IsGroup => IsSoftwareGroup || Members.Length > 0 || Id.StartsWith("stereo:", StringComparison.Ordinal);
-    public bool Complete => !IsGroup || (IsSoftwareGroup ? Members.Length >= 2 : Members.Length == 2) && Members.All(m => m.Online && (GroupMode == "multi_room" && m.IsGroup ? !m.IsSoftwareGroup && m.Complete : !m.IsGroup && (!IsSoftwareGroup || m.StereoId.Length == 0)));
+    // The native engine addresses each member by host, even when its service uses a different port.
+    private int NativeHostCount => Members.Where(m => m.Online && !m.IsGroup && !string.IsNullOrWhiteSpace(m.Address))
+        .Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+    // An overfull pair remains visible as 3/2 rather than looking ready.
+    [JsonIgnore] public int GroupDisplayMemberCount => IsSoftwareGroup || Members.Length > 2 ? Members.Length : NativeHostCount;
+    public bool Complete => !IsGroup || (IsSoftwareGroup
+        ? Members.Length >= 2 && Members.All(m => m.Online && (m.IsGroup
+            ? GroupMode == "multi_room" && !m.IsSoftwareGroup && m.Complete
+            : m.StereoId.Length == 0))
+        : Members.Length == 2 && NativeHostCount == 2);
     /// <summary>TXT-only four-state label; missing features never become classic.</summary>
     public AirPlayCapability Support => AirPlayCapabilityClassifier.Classify(Features, SourceVersion);
     /// <summary>WAC's routing predicate: TXT bit 40 and <c>srcvers &gt;= 354.54.6</c>.</summary>
@@ -36,7 +45,7 @@ public sealed record Receiver(string Id, string Name, string Address, int Port =
         _ => L.Get("AirPlay 2 support unknown")
     };
     private string BaseDetail => Model.Length > 0 ? Model : L.Get("AirFlash receiver");
-    public string Detail => IsSoftwareGroup ? (GroupMode == "multi_room" ? (Members.Length > 0 ? L.Format("Multi-room · {0} speakers", Members.Length) : L.Get("Multi-room")) : L.Get("Software stereo · experimental")) : IsGroup ? L.Format("HomePod stereo · {0}/2", Members.Length) : $"{BaseDetail} · {CapabilityDetail}";
+    public string Detail => IsSoftwareGroup ? (GroupMode == "multi_room" ? (Members.Length > 0 ? L.Format("Multi-room · {0} speakers", Members.Length) : L.Get("Multi-room")) : L.Get("Software stereo · experimental")) : IsGroup ? L.Format("HomePod stereo · {0}/2", GroupDisplayMemberCount) : $"{BaseDetail} · {CapabilityDetail}";
     [JsonIgnore] public IEnumerable<Receiver> Peers => GroupMode == "multi_room" ? Members.SelectMany(m => m.IsGroup ? m.Members.Select(p => p with { SyncOffsetMs = m.SyncOffsetMs }) : new[] { m }) : IsGroup ? Members : [this];
     internal IEnumerable<string> LatencySettingsIds => IsSoftwareGroup ? Members.Select(member => member.Id) : [Id];
     internal string OptionsIdForPeer(Receiver peer)

@@ -23,6 +23,12 @@ public sealed class SoftwareStereoTests
         Assert.Equal(new[] { "a", "b", "c" }, group.Peers.Select(p => p.Id));
         Assert.Equal(new[] { 15, 15, 0 }, group.Peers.Select(p => p.SyncOffsetMs));
         Assert.False(SoftwareStereo.Resolve([pair with { Members = [left] }, other], settings).Single().Online);
+        var duplicateHost = pair with { Members = [left, right with { Address = left.Address, Port = left.Port + 1 }] };
+        Assert.DoesNotContain(duplicateHost, SoftwareStereo.Candidates([duplicateHost, other], multiRoom: true));
+        var unresolved = Assert.Single(SoftwareStereo.Resolve([duplicateHost, other], settings));
+        Assert.False(unresolved.Complete);
+        Assert.False(unresolved.Online);
+        Assert.Equal(new[] { pair.Id, other.Id }, unresolved.Members.Select(member => member.Id));
         var classic = other with { Features = 0 };
         var membership = new GroupMembership();
         Assert.True(membership.TryAdd(pair));
