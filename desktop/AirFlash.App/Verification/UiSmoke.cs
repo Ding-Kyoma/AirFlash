@@ -62,6 +62,16 @@ internal static class UiSmoke
             }
             catch (Exception error) { App.WriteOutput(args, new { ok = false, checks, error = error.ToString() }); return 1; }
         }
+        if (args.Contains("--ui-automatic-admission-smoke"))
+        {
+            try
+            {
+                await UiAutomaticAdmission.RunAsync(checks);
+                App.WriteOutput(args, new { ok = true, checks });
+                return 0;
+            }
+            catch (Exception error) { App.WriteOutput(args, new { ok = false, checks, error = error.ToString() }); return 1; }
+        }
         if (args.Contains("--ui-pairing-hint-smoke"))
         {
             try
