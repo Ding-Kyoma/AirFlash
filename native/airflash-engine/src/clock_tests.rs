@@ -598,3 +598,37 @@ fn older_exchange_instants_cannot_refresh_or_inflate_readiness() {
     state.exchanged(start + Duration::from_millis(250));
     assert!(state.ready(start + Duration::from_millis(250)));
 }
+
+#[test]
+fn a_sender_records_an_announce_without_becoming_a_follower() {
+    let (peer, _remote_event, remote_general) = crate::test_net::ptp_receiver_sockets();
+    let event = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let general = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local_general = general.local_addr().unwrap();
+    let timer = PtpMaster::from_sockets(vec![peer], vec![], Clock::new(), event, general).unwrap();
+    let next_probe = Instant::now() + Duration::from_secs(60);
+    timer.states.lock().unwrap().get_mut(&peer).unwrap().next_probe = Some(next_probe);
+    timer.activate(peer, local_general.ip());
+
+    let mut packet = announce(9, 0, 0);
+    packet[47] = OUR_PRIORITY1 - 1;
+    remote_general.send_to(&packet, local_general).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = timer.snapshots().remove(0);
+        if snapshot.packets.received_by_type[11] != 0 {
+            assert_eq!(snapshot.mode, "sender");
+            assert_eq!(snapshot.bmca_grandmaster, Some(9));
+            assert_eq!(snapshot.bmca_priority1, Some(OUR_PRIORITY1 - 1));
+            assert!(snapshot.better_master);
+            break;
+        }
+        assert!(Instant::now() < deadline, "sender did not receive the Announce");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let states = timer.states.lock().unwrap();
+    let state = &states[&peer];
+    assert_eq!(state.announced_clock_id, Some(9));
+    assert_eq!(state.bmca_probes, 0);
+    assert!(!state.announce_probe_due(next_probe));
+}
