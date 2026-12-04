@@ -263,6 +263,39 @@ public sealed class DiscoveryLifecycleTests
         Assert.Empty(notifications);
     }
 
+    [Theory]
+    [InlineData("current")]
+    [InlineData("logger-restarts")]
+    [InlineData("subscriber-restarts")]
+    [InlineData("subscriber-admits-retry")]
+    public void BrowseFailureReachesOnlyObserversOfTheCurrentAttempt(string transition)
+    {
+        Action? restart = null;
+        using var fixture = new Fixture(_ =>
+        {
+            if (transition == "logger-restarts") restart?.Invoke();
+        });
+        fixture.Discovery.Start();
+        var browser = fixture.Dns.Browses.Single(operation => operation.Name == Airplay);
+        restart = () => { fixture.Discovery.Stop(); fixture.Discovery.Start(); };
+        var first = new List<string>();
+        var later = new List<string>();
+        fixture.Discovery.Failed += message =>
+        {
+            first.Add(message);
+            if (transition == "subscriber-restarts") restart();
+            if (transition == "subscriber-admits-retry") fixture.TickAfter(TimeSpan.FromSeconds(1));
+        };
+        fixture.Discovery.Failed += later.Add;
+
+        browser.Announced(5);
+        if (transition == "logger-restarts") Assert.Empty(first);
+        else Assert.Single(first);
+        if (transition == "current") Assert.Equal(first, later);
+        else Assert.Empty(later);
+        if (transition != "current") Assert.NotSame(browser, fixture.Dns.Browses.Last(operation => operation.Name == Airplay));
+    }
+
     [Fact]
     public void RemovedReceiverIsNotRepublishedToLaterSubscribers()
     {
