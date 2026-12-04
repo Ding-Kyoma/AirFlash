@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 namespace AirFlash.Core;
 
 public sealed record MemberTransportMetrics(string Host, long? PacketsSent, long? SendErrors, long? SyncErrors,
@@ -6,6 +7,8 @@ public sealed record MemberTransportMetrics(string Host, long? PacketsSent, long
     long? RetransmitQueueDrops, long? RetransmitSendErrors, double? FeedbackRttMs, long? FeedbackFailures,
     bool? FeedbackDelayed, long? EventMessages, double? ReceiverLatencyMs, bool? ReceiverLatencyEstimated)
 {
+    /// <summary>Anonymous identifier used by this playback's retained counter changes.</summary>
+    public long? HistoryMemberId { get; init; }
     public long? FeedbackSuccesses { get; init; }
     public bool? PtpReady { get; init; }
     public bool? PtpRequired { get; init; }
@@ -55,4 +58,31 @@ public sealed record EngineNotice(string Code, string Host, string Channel, stri
 }
 public sealed record PlaybackDiagnostics(long ReconnectCount = 0, EngineNotice? LastFault = null, StreamMetrics? CaptureBeforeFault = null,
     TransportMetrics? TransportBeforeFault = null, TransportMetrics? Transport = null, IReadOnlyList<EngineNotice>? Warnings = null,
-    IReadOnlyList<JsonElement>? Negotiated = null, JsonElement? ClockStatus = null, JsonElement? SchedulerStatus = null);
+    IReadOnlyList<JsonElement>? Negotiated = null, JsonElement? ClockStatus = null, JsonElement? SchedulerStatus = null)
+{
+    public IReadOnlyList<PlaybackCounterDelta>? CounterDeltaHistory { get; init; }
+
+    // Build the key when diagnostics are serialized. An observation survives
+    // its receiver leaving, and its host expires with the last retained delta.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<long, string>? CounterHistoryMembers
+    {
+        get
+        {
+            Dictionary<long, string>? hosts = null;
+            foreach (var interval in CounterDeltaHistory ?? [])
+                foreach (var member in interval.Members ?? [])
+                    if (member.ObservedHost is { } host)
+                        (hosts ??= [])[member.Member] = host;
+            return hosts;
+        }
+    }
+}
+
+public sealed record PlaybackCounterDelta(DateTimeOffset ReceivedAt, int Attempt, long? SessionEpoch,
+    string Source, IReadOnlyDictionary<string, ulong>? Counters, IReadOnlyList<MemberCounterDelta>? Members = null);
+
+public sealed record MemberCounterDelta(long Member, IReadOnlyDictionary<string, ulong> Counters)
+{
+    internal string? ObservedHost { get; init; }
+}

@@ -316,6 +316,8 @@
           <StackPanel>
             <TextBlock Text="{Binding App.StatusTitle}" FontSize="20" FontWeight="SemiBold"/>
             <TextBlock Text="{Binding App.StatusDetail}" Style="{StaticResource Hint}" Margin="0,8,0,0"/>
+            <Button x:Name="CopyDiagnosticsButton" Content="{loc:Text 'Copy diagnostics'}" AutomationProperties.Name="{loc:Text 'Copy diagnostics'}"
+                    Command="{Binding CopyDiagnosticsCommand}" HorizontalAlignment="Left" Margin="0,12,0,0"/>
           </StackPanel>
         </Border>
         <UniformGrid Columns="2">
@@ -341,6 +343,18 @@
             <StackPanel>
               <TextBlock Text="{loc:Text 'Local dropped frames'}" Style="{StaticResource Hint}"/>
               <TextBlock Text="{Binding App.MonitorDrops}" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}" Margin="0,0,10,12">
+            <StackPanel>
+              <TextBlock Text="{loc:Text 'Local padded output frames'}" Style="{StaticResource Hint}"/>
+              <TextBlock x:Name="MonitorPaddedFramesValue" Text="{Binding App.MonitorPaddedFrames}" TextWrapping="Wrap" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}" Margin="0,0,10,12">
+            <StackPanel>
+              <TextBlock Text="{loc:Text 'Wholly padded capture pulls'}" Style="{StaticResource Hint}"/>
+              <TextBlock x:Name="MonitorFullyPaddedPacketsValue" Text="{Binding App.MonitorFullyPaddedPackets}" TextWrapping="Wrap" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
             </StackPanel>
           </Border>
           <Border Style="{StaticResource Card}" Margin="0,0,10,12">
@@ -408,6 +422,7 @@
           </StackPanel>
         </Border>
         <TextBlock Text="{loc:Text 'Local queue and transport statistics update about once per second. Resent packets are sent, not confirmed received. Delay parameters are not acoustic measurements. The last failure snapshot survives reconnection.'}" Style="{StaticResource Hint}"/>
+        <TextBlock Text="{loc:Text 'Padding counts missing output-rate frames before equalization. A wholly padded pull replaces all 352 frames. Captured silence and scheduled fade or recovery silence are not missing capture. These are local capture counts; unavailable counters show —.'}" Style="{StaticResource Hint}" Margin="0,8,0,0"/>
         <Border Style="{StaticResource Card}" Margin="0,14,0,14">
           <Expander Header="{loc:Text 'Negotiated stream and clock status (experimental)'}" IsExpanded="False" Foreground="{DynamicResource TextBrush}">
             <Expander.HeaderTemplate>
