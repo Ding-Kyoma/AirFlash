@@ -1,18 +1,20 @@
-# AirFlash 0.7.1
+# AirFlash 0.7.2
 
-Changes since AirFlash 0.7.0.
+Changes since AirFlash 0.7.1.
 
 ## Features
 
-- Enable bit-exact passthrough by default when the Windows capture and stream sample rates match. During steady playback at unity gain, AirFlash preserves 16-bit PCM samples without resampling or dithering, with small corrections for clock drift.
-- Add native AirPlay stereo pairs to multi-room groups as a single playback destination.
-- Let the experimental Sound Glow setting follow the current album cover from a compatible Windows media player.
+- Include recent changes to capture and transport counters when you copy diagnostics from Monitor, including history for receivers that recently left a group.
+- Report capture padding alongside the other capture counters and include dropped receiver commands in transport metrics.
 
 ## Bug Fixes
 
-- Apply a native stereo pair's configured latency when it plays in a multi-room group.
-- Recover valid settings and speaker groups when a saved speaker group is malformed.
-- Report errors reading a saved receiver password so credential storage problems can be diagnosed.
-- Honor PATH order when selecting the .NET executable for command-line builds.
+- Limit how long device discovery waits for DNS results and safely finish outstanding requests when discovery stops.
+- Send playback to the receiver you selected, even when other entries share its address. Automatic connection can try another eligible receiver after a failed attempt and respects newer playback requests.
+- Require two distinct hosts for a native stereo pair and improve PTP timing negotiation with compatible receivers.
+- Dismiss a pairing prompt when the receiver or engine stops waiting for input. Keep receiver controls and Settings choices clear of scrollbars.
+- Offer to restore the previous mute state of a Windows playback device if AirFlash is interrupted while muting local playback. Refresh the capture format when an audio endpoint reopens.
+- Stop sending group traffic after a receiver ends the session. Finish pending metadata requests before disconnecting and clear Now Playing information when its Windows media source closes.
+- Keep copied engine diagnostics associated with the stream that requested them and show engine errors when startup or application queries fail.
 
-Download **AirFlash-0.7.1.msi** or the portable **AirFlash.exe**. Verify the download against **SHA256SUMS.txt**. The binaries are unsigned.
+Download **AirFlash-0.7.2.msi** or the portable **AirFlash.exe**. Verify the download against **SHA256SUMS.txt**. The binaries are unsigned.
