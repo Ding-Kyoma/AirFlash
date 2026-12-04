@@ -749,6 +749,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public async Task<SettingsApplyResult> ApplyAsync(AppSettings baseline, AppSettings draft, Action<string>? progress = null)
     {
         if (_closing || _resetting) throw new InvalidOperationException(L.Get("The application is closing."));
+        var explicitIntent = Session.CaptureAutomaticRequest().ExplicitIntent;
         baseline = baseline.Clone(); draft = draft.Clone();
         _volumeTimer.Stop();
         BeginEligibilityChange();
@@ -787,7 +788,13 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             }
             using (UiPerformance.Measure("apply.ui"))
             {
-                if (!before.AutoConnectOnDiscover && merged.AutoConnectOnDiscover) { _autoSuppressed = false; _autoAttempted.Clear(); }
+                // A later explicit playback command takes precedence over this saved preference.
+                if (!before.AutoConnectOnDiscover && merged.AutoConnectOnDiscover &&
+                    explicitIntent == Session.CaptureAutomaticRequest().ExplicitIntent)
+                {
+                    _autoSuppressed = false;
+                    _autoAttempted.Clear();
+                }
                 // Preserve edits made in the panel while this snapshot was being saved.
                 _settings = revision == _editRevision ? merged.Clone() : SettingsMerge.Merge(before, _settings, merged);
                 foreach (var removed in baseline.Receivers.Keys.Except(draft.Receivers.Keys)) _settings.Receivers.Remove(removed);
