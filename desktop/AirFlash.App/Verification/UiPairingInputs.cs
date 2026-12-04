@@ -14,6 +14,7 @@ namespace AirFlash.App.Verification;
 internal static class UiPairingInputs
 {
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(6);
+    private enum PromptAction { Submit, Cancel, Stop, EngineExit }
     private enum InputMode { Assigned, Typed, Clipboard }
     public static async Task RunAsync(List<string> checks, bool useClipboard = false)
     {
@@ -24,7 +25,7 @@ internal static class UiPairingInputs
         try
         {
             await PreCancelledAsync(checks);
-            await CaseAsync("12-34", "1234", cancel: false, stop: false, checks, InputMode.Typed);
+            await CaseAsync("12-34", "1234", PromptAction.Submit, checks, InputMode.Typed);
             foreach (var (text, pin) in new (string, string?)[]
             {
                 ("12-34", "1234"), ("1234", "1234"), ("12345678", "12345678"),
@@ -33,11 +34,13 @@ internal static class UiPairingInputs
                 ("12 34", null), (" 1234", null), ("1234\n", null),
                 ("１２３４", null), ("١٢٣٤", null), ("12−34", null),
                 ("-------------1234", null)
-            }) await CaseAsync(text, pin, cancel: false, stop: false, checks);
-            await CaseAsync("1234", "1234", cancel: true, stop: false, checks);
-            await CaseAsync("1234", "1234", cancel: false, stop: true, checks);
-            await CaseAsync("12-AB-34", "12-AB-34", cancel: false, stop: false, checks, password: true);
-            await CaseAsync("12-AB-34", "12-AB-34", cancel: true, stop: false, checks, password: true);
+            }) await CaseAsync(text, pin, PromptAction.Submit, checks);
+            await CaseAsync("1234", "1234", PromptAction.Cancel, checks);
+            await CaseAsync("1234", "1234", PromptAction.Stop, checks);
+            await CaseAsync("1234", "1234", PromptAction.EngineExit, checks);
+            await CaseAsync("synthetic password", "synthetic password", PromptAction.EngineExit, checks, password: true);
+            await CaseAsync("12-AB-34", "12-AB-34", PromptAction.Submit, checks, password: true);
+            await CaseAsync("12-AB-34", "12-AB-34", PromptAction.Cancel, checks, password: true);
             if (useClipboard)
                 foreach (var (text, inserted, pin) in new (string, string, string?)[]
                 {
@@ -52,7 +55,7 @@ internal static class UiPairingInputs
                     ("-------------1234", "-------------123", null),
                     // A single-line TextBox pastes only the prefix before a line break.
                     ("12\n34", "12", null), ("1234\n", "1234", "1234")
-                }) await CaseAsync(text, pin, cancel: false, stop: false, checks, InputMode.Clipboard, inserted);
+                }) await CaseAsync(text, pin, PromptAction.Submit, checks, InputMode.Clipboard, inserted);
         }
         finally
         {
@@ -91,7 +94,7 @@ internal static class UiPairingInputs
     private static Window Owner()
         => new() { Width = 320, Height = 100, Title = "Synthetic pairing verification", ShowInTaskbar = false };
 
-    private static async Task CaseAsync(string text, string? pin, bool cancel, bool stop, List<string> checks,
+    private static async Task CaseAsync(string text, string? pin, PromptAction action, List<string> checks,
         InputMode input = InputMode.Assigned, string? inserted = null, bool password = false)
     {
         var factory = new PairingFactory();
@@ -107,7 +110,12 @@ internal static class UiPairingInputs
         controller.Changed += snapshot =>
         {
             if (Volatile.Read(ref actionStarted) && (snapshot.State is PlaybackState.Streaming or PlaybackState.Error or PlaybackState.Idle))
-                terminal.TrySetResult();
+            {
+                if (action == PromptAction.EngineExit && !closed.Task.IsCompleted)
+                    terminal.TrySetException(new InvalidOperationException("Pairing ended before the modal dialog closed."));
+                else
+                    terminal.TrySetResult();
+            }
         };
         try
         {
@@ -151,8 +159,9 @@ internal static class UiPairingInputs
                                 _ => "PIN text-replacement enablement follows normalized ASCII length"
                             }, checks);
                             Volatile.Write(ref actionStarted, true);
-                            if (stop) stopTask = controller.StopAsync();
-                            else Invoke(cancel || pin is null ? dismiss : pair);
+                            if (action == PromptAction.Stop) stopTask = controller.StopAsync();
+                            else if (action == PromptAction.EngineExit) factory.ExitDuringPairing();
+                            else Invoke(action == PromptAction.Cancel || pin is null ? dismiss : pair);
                             handled.TrySetResult();
                         }
                         catch (Exception error) { handled.TrySetException(error); dialog.Close(); }
@@ -163,7 +172,7 @@ internal static class UiPairingInputs
             await closed.Task.WaitAsync(Limit);
             Check(prompt is { IsVisible: false }, "Every PIN submission, dismissal and cancellation closes its modal dialog", checks);
             var pins = factory.Commands.Where(command => command.Text("command") == "pair_pin").ToArray();
-            if (pin is not null && !cancel && !stop)
+            if (pin is not null && action == PromptAction.Submit)
             {
                 Check(controller.Snapshot.State == PlaybackState.Streaming,
                     "An accepted synthetic PIN reaches Streaming rather than Error", checks);
@@ -174,8 +183,13 @@ internal static class UiPairingInputs
             }
             else
             {
-                Check(controller.Snapshot.State == PlaybackState.Idle,
-                    "Invalid, dismissed and cancelled PIN input leaves the controller Idle", checks);
+                if (action == PromptAction.EngineExit)
+                    Check(controller.Snapshot.State == PlaybackState.Error,
+                        password ? "Engine exit closes the password dialog before publishing the failure"
+                                 : "Engine exit closes the PIN dialog before publishing the failure", checks);
+                else
+                    Check(controller.Snapshot.State == PlaybackState.Idle,
+                        "Invalid, dismissed and cancelled PIN input leaves the controller Idle", checks);
                 Check(pins.Length == 0 && !factory.Commands.Any(command => command.Text("command") == "start"),
                     "Invalid, dismissed or cancelled PIN input sends no PIN or playback command", checks);
             }
@@ -254,6 +268,7 @@ internal static class UiPairingInputs
     private sealed class PairingFactory : IEngineFactory
     {
         public readonly ConcurrentQueue<JsonElement> Commands = new();
+        public Action ExitDuringPairing { get; set; } = () => throw new InvalidOperationException("No pairing process.");
         public IEngineConnection Open() => new Connection(this);
     }
     private sealed class Connection(PairingFactory factory) : IEngineConnection
@@ -269,6 +284,7 @@ internal static class UiPairingInputs
                     version = 1, session_id = session, @event = "hello",
                     capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture" }
                 }));
+            if (command == "pair") factory.ExitDuringPairing = () => _events.Writer.TryComplete();
             var name = command switch { "pair" => JsonSerializer.SerializeToElement(parameters).Boolean("password_required") == true ? "password_required" : "pin_required", "pair_pin" => "paired", "start" => "streaming", _ => null };
             if (name is not null) _events.Writer.TryWrite(JsonSerializer.SerializeToElement(new { version = 1, session_id = session, @event = name }));
             if (command == "stop") _events.Writer.TryComplete();

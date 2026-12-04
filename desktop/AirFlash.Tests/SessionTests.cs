@@ -1843,7 +1843,7 @@ public sealed class SessionTests
     }
     // A manually awakened one-shot timer lets the test control both monotonic
     // time and an early wake-up without sleeping or scheduling real timers.
-    private sealed class ManualDeadlineClock : TimeProvider
+    internal sealed class ManualDeadlineClock : TimeProvider
     {
         private readonly object _gate = new();
         private readonly List<ManualTimer> _timers = [];
