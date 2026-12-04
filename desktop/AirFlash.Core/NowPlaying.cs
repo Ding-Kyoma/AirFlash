@@ -48,6 +48,8 @@ public sealed class NowPlayingPump(INowPlayingSource source, Func<long>? clock =
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(2);
     public TimeSpan Settle { get; init; } = TimeSpan.FromMilliseconds(300);
     public NowPlaying? LastPublished => _lastPublished;
+    /// <summary>The source no longer supplies a displayable track. Raised once per transition.</summary>
+    public event Action? SourceCleared;
     /// <summary>One poll. Returns the value to send, or null when nothing changed.</summary>
     public async Task<NowPlaying?> PollAsync(CancellationToken cancellation)
     {
@@ -56,6 +58,12 @@ public sealed class NowPlayingPump(INowPlayingSource source, Func<long>? clock =
         {
             // Nothing playing: keep the last display instead of blanking the speaker.
             _hasPending = false;
+            _pending = null;
+            if (_lastPublished is not null)
+            {
+                _lastPublished = null;
+                SourceCleared?.Invoke();
+            }
             return null;
         }
         var now = _clock();
