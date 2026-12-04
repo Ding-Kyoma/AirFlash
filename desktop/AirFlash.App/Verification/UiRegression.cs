@@ -410,6 +410,16 @@ internal static class UiRegression
             new Dictionary<string, string> { ["deviceid"] = "AA:BB:CC:DD:EE:01" })]);
         discovery.Publish(); await Until(() => engine.CreatedCount == 2 && app.Snapshot.State == PlaybackState.Error);
         Check(app.AllReceivers.Single().Id == "aabbccddee01", "a real offline-to-online transition permits another automatic attempt", checks);
+
+        var alternative = new Receiver("127.0.0.2:7000", "Alternative", "127.0.0.2");
+        discovery.Items = [.. discovery.Items, alternative];
+        discovery.Publish(); await Until(() => app.AllReceivers.Any(r => r.Id == alternative.Id));
+        await app.TryAutoConnectAsync();
+        await Until(() => app.Snapshot.State == PlaybackState.Error);
+        Check(engine.CreatedCount == 3 && app.Snapshot.Receiver?.Id == alternative.Id && app.Settings.LastReceiverId == alternative.Id,
+            "an attempted preferred receiver leaves an eligible alternative available for automatic playback", checks);
+        await app.TryAutoConnectAsync();
+        Check(engine.CreatedCount == 3, "each eligible receiver is attempted only once", checks);
     }
     private static async Task RunStereoIdentityRegressionAsync(List<string> checks, string directory)
     {
