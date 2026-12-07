@@ -835,7 +835,8 @@ public sealed class SessionTests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var audio = new FakeAudio { RestoreEntered = entered, RestoreGate = release };
         var engine = new FakeConnection();
-        var factory = new FakeFactory(engine);
+        var playbackAfterPair = new FakeConnection();
+        var factory = change == "pair" ? new FakeFactory(engine, playbackAfterPair) : new FakeFactory(engine);
         await using var controller = new SessionController(factory, audio, timing: Fast, sessionRecords: _ => { });
         var eligible = true;
         var request = controller.CaptureAutomaticRequest();
@@ -856,10 +857,20 @@ public sealed class SessionTests
         finally { release.TrySetResult(); }
         Assert.False(await admission.WaitAsync(TimeSpan.FromSeconds(3)));
         await explicitCommand.WaitAsync(TimeSpan.FromSeconds(3));
-        if (change is "pair" or "play")
+        if (change == "pair")
         {
-            await (change == "pair" ? engine.PairSent.Task : engine.Started.Task).WaitAsync(TimeSpan.FromSeconds(3));
-            Assert.Single(engine.Commands, c => c.Command is "start" or "pair");
+            await playbackAfterPair.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal("pair", Assert.Single(engine.Commands, c => c.Command is "pair" or "start").Command);
+            Assert.Single(engine.Commands, c => c.Command == "pair_pin");
+            Assert.Equal("start", Assert.Single(playbackAfterPair.Commands, c => c.Command is "pair" or "start").Command);
+            Assert.Equal("new", controller.Snapshot.Receiver?.Id);
+            Assert.Equal(2, factory.OpenCount);
+        }
+        else if (change == "play")
+        {
+            await engine.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal("start", Assert.Single(engine.Commands, c => c.Command is "start" or "pair").Command);
+            Assert.Equal("new", controller.Snapshot.Receiver?.Id);
             Assert.Equal(1, factory.OpenCount);
         }
         else
