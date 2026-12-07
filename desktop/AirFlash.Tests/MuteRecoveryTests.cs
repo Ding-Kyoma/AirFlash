@@ -642,6 +642,105 @@ public sealed class MuteRecoveryTests
         Assert.True(recovery.Snapshot.CanMute);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void RestoreAfterFailedKeepWritesTheSavedBit(bool previous, bool failAfterReplacement)
+    {
+        var backend = new Backend(!previous);
+        var journal = new Journal { Bytes = Saved(previous, "Owned") };
+        using var recovery = new MuteRecoveryCoordinator(backend, journal);
+        recovery.Initialize();
+        var entry = Assert.Single(recovery.Snapshot.Entries);
+        if (failAfterReplacement) journal.FailAfterState = "Abandoned";
+        else journal.FailState = "Abandoned";
+        Assert.Throws<IOException>(() => recovery.Resolve(recovery.Snapshot.Revision,
+            entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.KeepCurrent));
+        Assert.Equal(failAfterReplacement ? "Abandoned" : "Owned", State(journal.Bytes!));
+        Assert.Empty(backend.Writes);
+        var pending = Assert.Single(recovery.Snapshot.Entries);
+        Assert.False(pending.KnownRestored);
+        Assert.Equal(!previous, pending.CurrentMute);
+
+        journal.FailState = journal.FailAfterState = null;
+        recovery.Resolve(recovery.Snapshot.Revision,
+            pending.Owner, pending.Generation, pending.EndpointId, MuteRecoveryChoice.RestoreSaved);
+        Assert.Equal(new[] { previous }, backend.Writes);
+        Assert.Equal(previous, backend.Bit);
+        Assert.Equal("Resolved", State(journal.Bytes!));
+        Assert.True(recovery.Snapshot.CanMute);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnavailableEndpointKeepsNewRestorePendingAfterFailedKeep(bool failAfterReplacement)
+    {
+        var backend = new Backend(true);
+        var journal = new Journal { Bytes = Saved(false, "Owned") };
+        using (var recovery = new MuteRecoveryCoordinator(backend, journal))
+        {
+            recovery.Initialize();
+            var entry = Assert.Single(recovery.Snapshot.Entries);
+            if (failAfterReplacement) journal.FailAfterState = "Abandoned";
+            else journal.FailState = "Abandoned";
+            Assert.Throws<IOException>(() => recovery.Resolve(recovery.Snapshot.Revision,
+                entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.KeepCurrent));
+
+            journal.FailState = journal.FailAfterState = null;
+            backend.Unavailable = true;
+            Assert.ThrowsAny<Exception>(() => recovery.Resolve(recovery.Snapshot.Revision,
+                entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
+            recovery.Refresh();
+            var pending = Assert.Single(recovery.Snapshot.Entries);
+            Assert.Equal(MuteJournalState.Restoring, pending.State);
+            Assert.Null(pending.CurrentMute);
+            Assert.False(recovery.Snapshot.CanMute);
+            Assert.Equal("Restoring", State(journal.Bytes!));
+            Assert.Empty(backend.Writes);
+        }
+
+        using var reopened = new MuteRecoveryCoordinator(backend, journal);
+        reopened.Initialize();
+        Assert.Null(Assert.Single(reopened.Snapshot.Entries).CurrentMute);
+        backend.Unavailable = false;
+        reopened.Refresh();
+        var available = Assert.Single(reopened.Snapshot.Entries);
+        reopened.Resolve(reopened.Snapshot.Revision, available.Owner, available.Generation,
+            available.EndpointId, MuteRecoveryChoice.RestoreSaved);
+        Assert.Equal([false], backend.Writes);
+        Assert.Equal("Resolved", State(journal.Bytes!));
+        Assert.True(reopened.Snapshot.CanMute);
+    }
+
+    [Fact]
+    public void RestoreAfterFailedKeepRechecksTheShownBitAndPersistsBeforeChangingIt()
+    {
+        var backend = new Backend(true);
+        var journal = new Journal { Bytes = Saved(false, "Owned"), FailState = "Abandoned" };
+        using var recovery = new MuteRecoveryCoordinator(backend, journal);
+        recovery.Initialize();
+        var entry = Assert.Single(recovery.Snapshot.Entries);
+        void Choose(MuteRecoveryChoice choice) => recovery.Resolve(recovery.Snapshot.Revision,
+            entry.Owner, entry.Generation, entry.EndpointId, choice);
+        Assert.Throws<IOException>(() => Choose(MuteRecoveryChoice.KeepCurrent));
+        journal.FailState = "Restoring";
+        Assert.Throws<IOException>(() => Choose(MuteRecoveryChoice.RestoreSaved));
+        Assert.Equal("Owned", State(journal.Bytes!));
+        Assert.Empty(backend.Writes);
+        Assert.False(recovery.Snapshot.CanMute);
+
+        journal.FailState = null;
+        backend.Bit = false;
+        Assert.Throws<InvalidOperationException>(() => Choose(MuteRecoveryChoice.RestoreSaved));
+        recovery.Refresh();
+        Assert.Empty(backend.Writes);
+        Assert.True(recovery.Snapshot.CanMute);
+        Assert.Equal("Resolved", State(journal.Bytes!));
+    }
+
     [Fact]
     public void ExplicitRecoveryFailsBeforeMutationOnWriteErrorAndKnownSuccessfulChoiceOnlyRetriesPersistence()
     {

@@ -185,8 +185,23 @@ public sealed class MuteRecoveryCoordinator(IMuteEndpointBackend backend, IMuteR
             if (!Enum.IsDefined(choice)) throw new ArgumentOutOfRangeException(nameof(choice));
             var record = _records.SingleOrDefault(record => record.Owner == owner && record.Generation == generation && record.EndpointId == endpointId)
                 ?? throw new InvalidOperationException("The selected mute recovery owner no longer exists.");
-            if (record.Settled) { Persist(); return; }
+            // A completed restore or repeated Keep only needs its journal write.
+            // A new Restore after a failed Keep must recheck the endpoint and journal.
+            if (record.Settled && (record.KnownRestored || choice == MuteRecoveryChoice.KeepCurrent))
+            {
+                Persist();
+                return;
+            }
             if (_blocked is not null || !record.CurrentMute.HasValue) throw new InvalidOperationException("The endpoint or journal is unavailable. Refresh before deciding.");
+            var reversesKeep = record.Settled;
+            if (reversesKeep)
+            {
+                // The failed Keep may already have replaced the journal. Preserve the new
+                // obligation even if the endpoint is unavailable until a later launch.
+                record.Settled = false;
+                record.State = MuteJournalState.Restoring;
+                Persist();
+            }
             var shownMute = record.CurrentMute;
             record.CurrentMute = null;
             using var endpoint = OpenExact(endpointId);
@@ -203,8 +218,11 @@ public sealed class MuteRecoveryCoordinator(IMuteEndpointBackend backend, IMuteR
             }
             else
             {
-                record.State = MuteJournalState.Restoring;
-                Persist();
+                if (!reversesKeep)
+                {
+                    record.State = MuteJournalState.Restoring;
+                    Persist();
+                }
                 record.MutationAttempted = true;
                 try { endpoint.Muted = record.PreviousMute; }
                 catch { record.CurrentMute = null; throw; }
