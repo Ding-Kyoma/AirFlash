@@ -457,8 +457,9 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
 
     private void CallbackFailed(long token, string message)
     {
-        lock (_sync) { if (_disposed || !_owners.ContainsKey(token)) return; }
-        Report(L.Format("Receiver discovery: {0}", message));
+        Owner? owner;
+        lock (_sync) { if (_disposed || !_owners.TryGetValue(token, out owner)) return; }
+        Report(L.Format("Receiver discovery: {0}", message), owner);
     }
 
     private void Run(Work work)

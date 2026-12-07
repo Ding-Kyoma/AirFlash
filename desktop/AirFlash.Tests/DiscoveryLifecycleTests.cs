@@ -264,11 +264,14 @@ public sealed class DiscoveryLifecycleTests
     }
 
     [Theory]
-    [InlineData("current")]
-    [InlineData("logger-restarts")]
-    [InlineData("subscriber-restarts")]
-    [InlineData("subscriber-admits-retry")]
-    public void BrowseFailureReachesOnlyObserversOfTheCurrentAttempt(string transition)
+    [InlineData("current", false)]
+    [InlineData("logger-restarts", false)]
+    [InlineData("subscriber-restarts", false)]
+    [InlineData("subscriber-admits-retry", false)]
+    [InlineData("current", true)]
+    [InlineData("logger-restarts", true)]
+    [InlineData("subscriber-restarts", true)]
+    public void BrowseFailureReachesOnlyObserversOfTheCurrentAttempt(string transition, bool callbackException)
     {
         Action? restart = null;
         using var fixture = new Fixture(_ =>
@@ -288,8 +291,11 @@ public sealed class DiscoveryLifecycleTests
         };
         fixture.Discovery.Failed += later.Add;
 
-        browser.Announced(5);
+        const string detail = "Synthetic callback exception.";
+        if (callbackException) browser.EmitCallbackFailure(detail);
+        else browser.Announced(5);
         if (transition == "logger-restarts") Assert.Empty(first);
+        else if (callbackException) Assert.Equal(L.Format("Receiver discovery: {0}", detail), Assert.Single(first));
         else Assert.Single(first);
         if (transition == "current") Assert.Equal(first, later);
         else Assert.Empty(later);
@@ -1186,7 +1192,8 @@ public sealed class DiscoveryLifecycleTests
         public Task DeferredCancellation { get; private set; } = Task.CompletedTask;
         public event Action? Settled;
         public event Action<string>? CancellationFailed;
-        public event Action<string>? CallbackFailed { add { } remove { } }
+        public event Action<string>? CallbackFailed;
+        public void EmitCallbackFailure(string message) => CallbackFailed?.Invoke(message);
         public int CancellationFailureSubscriberCount => CancellationFailed?.GetInvocationList().Length ?? 0;
         public void EmitCancellationFailure(string message) => CancellationFailed?.Invoke(message);
         public uint Start()
