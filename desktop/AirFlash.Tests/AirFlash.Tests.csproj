@@ -16,6 +16,7 @@
     <Compile Include="../AirFlash.App/Ui/VolumeSliderMath.cs" Link="VolumeSliderMath.cs"/>
     <Compile Include="../AirFlash.App/Input/MediaKeys.cs" Link="MediaKeys.cs"/>
     <Compile Include="../AirFlash.App/Services/TrayRegistration.cs" Link="TrayRegistration.cs"/>
+    <Compile Include="../AirFlash.App/Verification/DiscoveryCheck.cs" Link="DiscoveryCheck.cs"/>
     <Compile Include="../AirFlash.App/Services/WindowsDiscovery.cs" Link="WindowsDiscovery.cs"/>
     <Compile Include="../AirFlash.App/Services/DnsServiceApi.cs" Link="DnsServiceApi.cs"/>
     <Compile Include="../AirFlash.App/Services/NativeDnsServiceApi.cs" Link="NativeDnsServiceApi.cs"/>
