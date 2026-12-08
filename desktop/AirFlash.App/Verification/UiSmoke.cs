@@ -51,12 +51,16 @@ internal static class UiSmoke
             }
             catch (Exception error) { App.WriteOutput(args, new { ok = false, checks, error = error.ToString() }); return 1; }
         }
-        if (args.Contains("--ui-regression") || args.Contains("--ui-regression-smoke") || args.Contains("--receiver-settings-regression"))
+        if (args.Contains("--ui-regression") || args.Contains("--ui-regression-smoke") || args.Contains("--receiver-settings-regression") || args.Contains("--ui-notice-smoke"))
         {
             try
             {
                 if (args.Contains("--receiver-settings-regression")) await ReceiverSettingsRegression.RunAsync(checks, directory);
-                else await UiRegression.RunAsync(checks, directory);
+                else
+                {
+                    await VerifyNoticeDismissalAsync(checks);
+                    if (!args.Contains("--ui-notice-smoke")) await UiRegression.RunAsync(checks, directory);
+                }
                 App.WriteOutput(args, new { ok = true, checks, note = "WPF regression with simulated services. Shell tray and physical DPI are outside this run." });
                 return 0;
             }
@@ -538,6 +542,51 @@ internal static class UiSmoke
         Color color => color,
         _ => throw new InvalidOperationException($"Resource '{key}' is not a color or brush.")
     };
+    private static async Task VerifyNoticeDismissalAsync(List<string> checks)
+    {
+        var discovery = new MockDiscovery();
+        var engine = new MockFactory();
+        await using var app = new AppViewModel(new MemoryStore(), discovery, new MockAutostart(),
+            new MockAudio(), engine, Application.Current.Dispatcher);
+        var panel = new ControlPanel(app) { MenuOpen = true };
+        try
+        {
+            panel.ShowPanel();
+            await app.Session.StartAsync(discovery.Items[0], app.Settings);
+            await Until(() => app.Snapshot.State == PlaybackState.Streaming);
+            var dismiss = panel.FindName("DismissNoticeButton") as Button;
+            Check(dismiss is not null, "panel provides a dismiss action for notifications", checks);
+            var button = dismiss!;
+            var banner = (Border)panel.FindName("NoticeBanner");
+            var details = Descendants(panel).OfType<Expander>().Single(e => Equals(e.Header, L.Get("View error details")));
+            var owner = app.Session.CaptureAutomaticRequest();
+            var starts = engine.CreatedCount;
+            const string first = "Synthetic discovery warning";
+            const string second = "Different synthetic discovery warning";
+
+            Check(!banner.IsVisible && !button.IsEnabled, "empty notification has no active dismiss button", checks);
+            discovery.PublishFailure(first);
+            await Until(() => banner.IsVisible && button.IsVisible && button.IsEnabled);
+            Check(button.Focusable && System.Windows.Automation.AutomationProperties.GetName(button) == L.Get("Dismiss notification"),
+                "notification dismissal has a localized accessible name", checks);
+            Invoke(button);
+            await Until(() => !banner.IsVisible);
+            details.IsExpanded = true;
+            await Pump();
+            Check(details.IsVisible && Descendants(details).OfType<TextBlock>().Any(t => t.IsVisible && t.Text == first),
+                "dismissed notification remains readable in error details", checks);
+
+            discovery.PublishFailure(first);
+            await Pump();
+            Check(!banner.IsVisible && !button.IsEnabled, "an identical discovery warning stays dismissed", checks);
+            discovery.PublishFailure(second);
+            await Until(() => banner.IsVisible && button.IsEnabled && Descendants(banner).OfType<TextBlock>().Any(t => t.IsVisible && t.Text == second));
+            Check(app.Snapshot.State == PlaybackState.Streaming && owner == app.Session.CaptureAutomaticRequest()
+                && starts == engine.CreatedCount, "a different notice reopens the banner without disturbing playback", checks);
+        }
+        finally { panel.ShutdownPanel(); }
+    }
+
     private static async Task VerifyMonitorCountersAsync(List<string> checks)
     {
         var factory = new MockFactory { PeriodicMetrics = false };
@@ -704,7 +753,8 @@ internal static class UiSmoke
         public int Starts { get; private set; }
         public int Stops { get; private set; }
         public event Action<IReadOnlyList<Receiver>>? Changed;
-        public event Action<string>? Failed { add { } remove { } }
+        public event Action<string>? Failed;
+        public void PublishFailure(string message) => Failed?.Invoke(message);
         public void Start() { if (Running) return; Running = true; Starts++; RunningChanged?.Invoke(true); Publish(); }
         public void Stop() { if (!Running) return; Running = false; Stops++; RunningChanged?.Invoke(false); }
         public string SelectedInterface { get; private set; } = "";

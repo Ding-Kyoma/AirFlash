@@ -36,6 +36,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private AppSettings _settings;
     private SessionSnapshot _snapshot = new(PlaybackState.Idle);
     private string _notice = "";
+    private bool _noticeDismissed;
     private bool _volumeDirty, _autoSuppressed, _closing;
     private string? _defaultEndpoint;
     private long _editRevision;
@@ -58,7 +59,31 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private Task? _stopTask;
     private long _playIntent;
     public bool IsStopping { get; private set; }
-    public string Notice { get => _notice; private set { Set(ref _notice, value); Notify(nameof(ErrorDetails)); } }
+    public string Notice
+    {
+        get => _notice;
+        private set
+        {
+            if (_notice == value) return;
+            _notice = value;
+            _noticeDismissed = false;
+            Notify();
+            Notify(nameof(ErrorDetails));
+            RefreshNoticeBanner();
+        }
+    }
+    public bool HasNotice => !_noticeDismissed && !string.IsNullOrWhiteSpace(Notice);
+    public RelayCommand DismissNoticeCommand { get; }
+    private void DismissNotice()
+    {
+        _noticeDismissed = true;
+        RefreshNoticeBanner();
+    }
+    private void RefreshNoticeBanner()
+    {
+        Notify(nameof(HasNotice));
+        DismissNoticeCommand.Refresh();
+    }
     public int MasterVolume { get => _settings.MasterVolume; set { if (_closing || _resetting) return; value = Math.Clamp(value, 0, 100); if (value == _settings.MasterVolume) return; _settings.MasterVolume = value; VolumeChanged(); Notify(); } }
     public bool Muted => Session.Muted;
     public string MuteLabel => Muted ? L.Get("Unmute") : L.Get("Mute");
@@ -177,6 +202,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public event Action? CatalogChanged;
     public AppViewModel(ISettingsStore store, IDiscoveryService discovery, IAutostart autostart, IAudioService audio, IEngineFactory factory, Dispatcher dispatcher, EngineInitialization? engine = null, IApplicationCatalog? applications = null, IReceiverCapabilityCatalog? receiverCapabilities = null, IRestartService? restart = null, UpdateCheckState? updates = null)
     {
+        DismissNoticeCommand = new(DismissNotice, () => HasNotice);
         _engine = engine;
         _restart = restart ?? new RestartService();
         Updates = updates ?? new UpdateCheckState(new UpdateService(UpdateClient), Version.TryParse(AppPaths.Version, out var version) ? version : new Version(0, 0, 0));
