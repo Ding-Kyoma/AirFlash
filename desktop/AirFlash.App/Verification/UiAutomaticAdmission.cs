@@ -14,16 +14,18 @@ internal static class UiAutomaticAdmission
             await VerifyAsync(change, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: false, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: true, checks);
-        await VerifyQuitDuringApplyAsync(checks);
+        await VerifyQuitAsync(switching: false, checks);
+        await VerifyQuitAsync(switching: true, checks);
     }
 
-    private static async Task VerifyQuitDuringApplyAsync(List<string> checks)
+    private static async Task VerifyQuitAsync(bool switching, List<string> checks)
     {
         var dispatcher = Application.Current.Dispatcher;
         var limit = TimeSpan.FromSeconds(6);
         var store = new MemoryStore();
-        var receiver = new Receiver("candidate", "Candidate", "192.0.2.1");
-        var discovery = new MockDiscovery { Items = [receiver] };
+        var current = new Receiver("current", "Current", "192.0.2.1");
+        var replacement = new Receiver("next", "Next", "192.0.2.2");
+        var discovery = new MockDiscovery { Items = [current, replacement] };
         var engine = new MockFactory();
         await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), engine, dispatcher);
         var catalog = Signal();
@@ -32,9 +34,27 @@ internal static class UiAutomaticAdmission
         await catalog.Task.WaitAsync(limit);
         var started = Signal();
         app.Session.Changed += state => { if (state.State == PlaybackState.Streaming) started.TrySetResult(); };
-        await app.ToggleAsync(receiver);
+        await app.ToggleAsync(current);
         await started.Task.WaitAsync(limit);
         await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+        if (switching)
+        {
+            var stopping = engine.StopEntered = Signal();
+            var cleanup = engine.StopGate = Signal();
+            var change = app.ToggleAsync(replacement);
+            try
+            {
+                await stopping.Task.WaitAsync(limit);
+                app.BeginShutdown();
+            }
+            finally { cleanup.TrySetResult(); }
+            await change.WaitAsync(limit);
+            await app.DisposeAsync().AsTask().WaitAsync(limit);
+            if (engine.CreatedCount != 1 || store.Saved.LastReceiverId != current.Id)
+                throw new InvalidOperationException("Quit persisted or started the rejected replacement.");
+            checks.Add("Quit during receiver cleanup preserves the last admitted receiver");
+            return;
+        }
         var owner = app.Session.CaptureAutomaticRequest().Generation;
         using var editor = new SettingsViewModel(app);
         editor.Draft.LatencyMode = "custom";
@@ -53,13 +73,13 @@ internal static class UiAutomaticAdmission
         finally { release.TrySetResult(); }
         if (!await apply.WaitAsync(limit) || store.Saved.LatencyMode != "custom" || app.Settings.CustomBufferMs != 150)
             throw new InvalidOperationException("Quit lost a settings save already in progress.");
-        var row = app.Receivers.Single(r => r.Receiver.Id == receiver.Id);
+        var row = app.Receivers.Single(r => r.Receiver.Id == current.Id);
         if (app.Session.CaptureAutomaticRequest().Generation != owner || app.Snapshot.State != PlaybackState.Streaming
             || row.PlaybackCommand != app.StopCommand || !row.PlaybackCommand.CanExecute(null))
             throw new InvalidOperationException("Apply replaced the active connection or hid Stop during Quit.");
         await app.StopAsync().WaitAsync(limit);
         await app.TryAutoConnectAsync();
-        await app.ToggleAsync(receiver);
+        await app.ToggleAsync(current);
         if (app.Snapshot.State != PlaybackState.Idle || row.PlaybackCommand.CanExecute(null) || engine.CreatedCount != 1)
             throw new InvalidOperationException("Playback was readmitted during Quit.");
         checks.Add("Quit preserves the pending save and Stop without admitting replacement playback");

@@ -42,6 +42,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private long _editRevision;
     private Task _startup = Task.CompletedTask;
     private Task? _disposeTask;
+    private bool _disposing;
     private bool _monitorVisible;
     private readonly Dictionary<string, string> _monitorValues = [];
     public EndpointCatalog Endpoints { get; }
@@ -269,7 +270,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             _discoverySearchTimer!.Stop(); _searchSettled = true; Notify(nameof(DiscoveryEmptyTitle));
         }, dispatcher);
         _discoverySearchTimer.Stop();
-        StopCommand = new(() => StopAsync(), ShowError, () => !IsStopping && (_snapshot.IsActive || Session.NeedsCleanup));
+        StopCommand = new(() => StopAsync(), ShowError, () => !_disposing && !IsStopping && (_snapshot.IsActive || Session.NeedsCleanup));
         ReconnectCommand = new(() => _snapshot.Receiver is { } receiver ? ToggleAsync(receiver) : Task.CompletedTask, ShowError, () => CanReconnect);
         MuteCommand = new(async () => { await Session.SetMutedAsync(!Session.Muted); Notify(nameof(Muted)); Notify(nameof(MuteLabel)); }, ShowError);
         MergeManualReceivers();
@@ -549,7 +550,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private void SessionChanged(SessionSnapshot snapshot) => _dispatcher.BeginInvoke(() => ApplySessionSnapshot(snapshot));
     private void ApplySessionSnapshot(SessionSnapshot snapshot)
     {
-        if (_disposeTask is not null || !ReferenceEquals(snapshot, Session.Snapshot)) return;
+        if (_disposing || !ReferenceEquals(snapshot, Session.Snapshot)) return;
         var title = StatusTitle; var detail = StatusDetail; var errors = ErrorDetails; var hint = ActionHint;
         var previous = _snapshot;
         _snapshot = snapshot;
@@ -640,6 +641,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     {
         if (userInitiated) _autoSuppressed = true;
         if (_stopTask is not null) return _stopTask;
+        if (_disposing) return Task.CompletedTask;
         ++_playIntent;
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _stopTask = completion.Task;
@@ -922,6 +924,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     {
         if (_closing) return;
         _closing = true;
+        ++_playIntent;
         Session.BeginShutdown();
         _volumeTimer.Stop(); _autoTimer.Stop(); _startupDiscoveryTimer.Stop(); _discoverySearchTimer.Stop();
         RefreshStopUi();
@@ -929,7 +932,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public ValueTask DisposeAsync() => new(_disposeTask ??= DisposeCoreAsync());
     private async Task DisposeCoreAsync()
     {
-        BeginShutdown(); Updates.Dispose(); _discovery.Dispose();
+        _disposing = true;
+        BeginShutdown();
+        StopCommand.Refresh();
+        Updates.Dispose(); _discovery.Dispose();
         if (_recovery is not null) _recovery.RecoveryChanged -= RecoveryChanged;
         _nowPlayingStop.Cancel();
         await _nowPlayingWork;
@@ -940,6 +946,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         try { await Endpoints.DrainAsync(); } catch (Exception error) { AppPaths.Log(error.ToString()); }
         await _settingsGate.WaitAsync(); _settingsGate.Release();
         try { await FlushVolumeAsync(); } catch (Exception error) { AppPaths.Log(error.ToString()); }
+        if (_stopTask is { } stopping)
+            try { await stopping; } catch (Exception error) { AppPaths.Log(error.ToString()); }
         try { await Session.DisposeAsync(); }
         finally
         {

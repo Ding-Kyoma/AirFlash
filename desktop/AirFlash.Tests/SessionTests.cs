@@ -1362,6 +1362,52 @@ public sealed class SessionTests
         await controller.StartAsync(Pod("b"), Settings()); await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(1)); Assert.True(first.Disposed);
         second.Emit("error", session: first.Session, message: "stale"); second.Emit("streaming"); await Until(() => controller.Snapshot.State == PlaybackState.Streaming); Assert.Equal("b", controller.Snapshot.Receiver!.Id);
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShutdownDuringPairCleanupSkipsTheNextProcess(bool stereo)
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = new FakeConnection { BlockDispose = release };
+        var factory = new FakeFactory(first, new FakeConnection(), new FakeConnection());
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        var receiver = stereo ? Pod() with { StereoId = "pair", Members = [Pod(), Pod("b") with { Address = "127.0.0.2" }] } : Pod();
+        await controller.PairAsync(receiver, Settings(), (_, _) => Task.FromResult<string?>("1234"));
+        try
+        {
+            await first.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            controller.BeginShutdown();
+        }
+        finally { release.TrySetResult(); }
+        await Until(() => controller.Snapshot.State != PlaybackState.Pairing);
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        Assert.Equal(1, factory.OpenCount);
+    }
+    [Fact]
+    public async Task ShutdownDuringBackoffSkipsTheNextPlaybackProcess()
+    {
+        var first = new FakeConnection();
+        var factory = new FakeFactory(first, new FakeConnection());
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        var backoff = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ended = new TaskCompletionSource<PlaybackState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += state =>
+        {
+            if (state.State == PlaybackState.Connecting && state.Diagnostics?.LastFault is not null)
+            {
+                controller.BeginShutdown();
+                backoff.TrySetResult();
+            }
+            if (backoff.Task.IsCompleted && state.State is PlaybackState.Idle or PlaybackState.Streaming)
+                ended.TrySetResult(state.State);
+        };
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        first.EmitData(new { @event = "error", code = "clock_lost", retryable = true });
+        await backoff.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(PlaybackState.Idle, await ended.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, factory.OpenCount);
+    }
     [Fact]
     public async Task ShutdownClosesAdmissionEvenWhenReplacementIsWaitingForCleanup()
     {

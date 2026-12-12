@@ -900,6 +900,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     private static bool UsesAdaptive(AppSettings settings, Receiver receiver) => !LatencyPolicy.Forced(settings, receiver)
         && receiver.LatencySettingsIds.All(id => (settings.ReadOptions(id).LatencyMode ?? settings.LatencyMode) == LatencyPolicy.Mode);
+    // An admitted worker can open more than one process (pairing or retry).
+    // Serialize admission with Quit, without holding the lock during process startup.
+    private bool EndIfShuttingDown(long epoch)
+    {
+        lock (_sync)
+        {
+            if (epoch != _generation) return true;
+            if (!_admissionClosed) return false;
+            _receiver = null;
+        }
+        Publish(epoch, PlaybackState.Idle);
+        return true;
+    }
     private async Task RunStreamAsync(Receiver receiver, long epoch, SessionStartIntent intent, CancellationToken cancellation)
     {
         var attempts = 0;
@@ -914,6 +927,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         var recovering = false;
         while (!cancellation.IsCancellationRequested)
         {
+            if (EndIfShuttingDown(epoch)) return;
             // A new process must not replace a mute obligation left by cleanup.
             EnsureMuteReady(_settings);
             var attemptIntent = intent;
@@ -945,6 +959,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     hosts[member.Id] = host;
                     peers.Add(new { receiver_id = member.Id, host, port = member.Port, codecs = member.Codecs.Select(x => (int)x).ToArray(), profile = PeerProfile(receiver, member, settings) });
                 }
+                if (EndIfShuttingDown(epoch)) return;
                 await using var connection = factory.Open();
                 ++diagnosticAttempt;
                 counterHistory.End();
@@ -1337,6 +1352,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     {
         foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
         {
+            if (EndIfShuttingDown(epoch)) throw new PairCancelledException();
             await using var connection = factory.Open();
             var session = Guid.NewGuid().ToString("N");
             SetConnection(connection, session);
