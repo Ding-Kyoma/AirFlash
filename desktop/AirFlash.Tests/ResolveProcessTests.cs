@@ -295,6 +295,57 @@ public sealed class ResolveProcessTests
         Assert.Equal(baseline, ResolveProcessDnsServiceApi.ProcessOwnerCount);
         Assert.All(factory.Children, item => { Assert.True(item.Child.Disposed); Assert.Equal(1, item.Child.Disposals); });
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FirstLookupsRetriesAndRefreshesShareHelperSlotsInDueOrder(bool firstLookupFails)
+    {
+        const int slots = ResolveProcessDnsServiceApi.ProcessLimit;
+        var factory = new BatchFactory();
+        var browsers = new Browsers();
+        var clock = new ManualClock();
+        var api = new TrackingApi(new ResolveProcessDnsServiceApi(browsers, factory));
+        using var discovery = new WindowsDiscovery(api, clock,
+            () => [new("synthetic", "LAN", "LAN", "192.0.2.254", true, 42)], _ => { });
+        discovery.SetInterface("synthetic");
+        var initial = Enumerable.Range(0, 6 * slots).Select(i => $"Receiver{i}.{Type}").ToArray();
+        var later = Enumerable.Range(0, slots).Select(i => $"New{i}.{Type}").ToArray();
+        try
+        {
+            discovery.Start();
+            browsers.Latest[0].Announce(initial);
+            for (var batch = 0; batch < 6; batch++)
+            {
+                var offset = batch * slots;
+                Assert.Equal(offset + slots, factory.Children.Count);
+                if (batch == 5) browsers.Latest[0].Announce(later);
+                var settled = api.Resolves.Skip(offset).Select(SettlementAfterCoordinator).ToArray();
+                await Task.WhenAll(factory.Children.Skip(offset).Select(item => item.Child.StartEntered.Task))
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+                // Complete every lookup before its five-second deadline. By batch six
+                // the first batch's refresh is due and later names are still waiting.
+                clock.Advance(TimeSpan.FromSeconds(4.5));
+                for (var i = offset; i < offset + slots; i++)
+                    factory.Complete(i, firstLookupFails && i == 0 ? 5u : 0u);
+                await Task.WhenAll(settled).WaitAsync(TimeSpan.FromSeconds(5));
+                clock.Advance(TimeSpan.FromMilliseconds(500));
+                discovery.Tick();
+            }
+
+            Assert.Equal(initial.Order(), factory.Children.Take(initial.Length).Select(item => item.Request.Name).Order());
+            // The later PTRs arrived after the first refresh was due. New arrivals
+            // must not starve those overdue refreshes either.
+            var nextBatch = factory.Children.Skip(initial.Length).Select(item => item.Request.Name).ToArray();
+            Assert.Equal(initial.Take(slots).Order(), nextBatch.Order());
+            if (firstLookupFails) Assert.Equal(initial[0], nextBatch[0]); // Backoff elapsed before any refresh was due.
+        }
+        finally
+        {
+            discovery.Stop();
+            foreach (var item in factory.Children) { item.Child.Reply.TrySetResult(null); item.Child.Exit.TrySetResult(); }
+            await Task.WhenAll(api.Settlements).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
     [Fact]
     public async Task RetainedHelperBatchReportsProlongedDeferralAndOneObservedExitAdmitsWaitingName()
     {
@@ -480,12 +531,12 @@ public sealed class ResolveProcessTests
             Assert.Equal(Type, request.Type); Assert.Equal(42u, request.InterfaceIndex);
             var child = new Child(); Children.Add((request, child)); return child;
         }
-        public void Complete(int index)
+        public void Complete(int index, uint status = 0)
         {
             var (request, child) = Children[index];
-            child.Reply.SetResult(JsonSerializer.Serialize(new ResolveReply(1, 0,
-                new(request.Name, request.Type, $"192.0.2.{index + 1}", 7000,
-                    new Dictionary<string, string> { ["deviceid"] = $"synthetic-{index}" }))));
+            child.Reply.SetResult(JsonSerializer.Serialize(new ResolveReply(1, status,
+                status == 0 ? new(request.Name, request.Type, $"192.0.2.{index + 1}", 7000,
+                    new Dictionary<string, string> { ["deviceid"] = $"synthetic-{index}" }) : null)));
             child.Exit.SetResult();
         }
     }
