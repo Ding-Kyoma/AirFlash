@@ -137,6 +137,36 @@ public sealed class WindowsDiscoveryTests
         Assert.Equal(new uint[] { 0, 0, 22, 22 }, api.Browsers.Select(b => b.Index).ToArray());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AdapterWarningReachesOnlyObserversOfTheCurrentSelection(bool restore)
+    {
+        var api = new FakeDns();
+        using var discovery = Create(api, adapters: () => [new("second", "LAN", "LAN", "192.0.2.2", true, 22)]);
+        var first = new List<string>();
+        var later = new List<string>();
+        discovery.Failed += message =>
+        {
+            first.Add(message);
+            if (restore) discovery.SetInterface("second");
+        };
+        discovery.Failed += later.Add;
+        discovery.Start();
+        discovery.SetInterface("missing");
+        Assert.Single(first);
+        if (restore)
+        {
+            Assert.Empty(later);
+            Assert.Equal(new uint[] { 0, 0, 22, 22 }, api.Browsers.Select(b => b.Index).ToArray());
+        }
+        else
+        {
+            Assert.Equal(first, later);
+            Assert.Equal(0, discovery.Snapshot.ActiveQueries);
+        }
+    }
+
     [Fact]
     public void PeriodicAdapterCheckDoesNotDelayExpiryOrResolveCancellation()
     {
