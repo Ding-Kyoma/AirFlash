@@ -12,6 +12,57 @@ internal static class UiAutomaticAdmission
     {
         foreach (var change in new[] { "pair", "stop", "absent", "disabled", "duplicate" })
             await VerifyAsync(change, checks);
+        await VerifyStopAndApplyAsync(stopDuringSave: false, checks);
+        await VerifyStopAndApplyAsync(stopDuringSave: true, checks);
+    }
+
+    private static async Task VerifyStopAndApplyAsync(bool stopDuringSave, List<string> checks)
+    {
+        var dispatcher = Application.Current.Dispatcher;
+        var store = new MemoryStore();
+        var candidate = new Receiver("candidate", "Candidate", "192.0.2.1");
+        var discovery = new MockDiscovery { Items = [candidate] };
+        var engine = new MockFactory();
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), engine, dispatcher);
+        var catalog = Signal();
+        app.CatalogChanged += () => catalog.TrySetResult();
+        discovery.Publish();
+        await catalog.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var started = Signal();
+        app.Session.Changed += state => { if (state.State == PlaybackState.Streaming) started.TrySetResult(); };
+        await app.ToggleAsync(candidate);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+        if (!app.StopCommand.CanExecute(null) || store.Saved.AutoConnectOnDiscover)
+            throw new InvalidOperationException("Expected active manual playback with auto-connect disabled.");
+        var baseline = app.Settings.Clone();
+        var draft = baseline.Clone();
+        draft.AutoConnectOnDiscover = true;
+        if (!stopDuringSave) await app.StopAsync();
+        var entered = store.SaveEntered = Signal();
+        var release = store.SaveGate = Signal();
+        var apply = app.ApplyAsync(baseline, draft);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (stopDuringSave) await app.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            if (app.Session.Snapshot.State != PlaybackState.Idle) throw new InvalidOperationException("Stop did not finish.");
+        }
+        finally { release.TrySetResult(); }
+        await apply.WaitAsync(TimeSpan.FromSeconds(8));
+        if (!store.Saved.AutoConnectOnDiscover) throw new InvalidOperationException("Apply was not persisted.");
+        var resumed = Signal();
+        app.Session.Changed += state => { if (state.State == PlaybackState.Streaming) resumed.TrySetResult(); };
+        await app.TryAutoConnectAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        if (app.Session.Snapshot.IsActive && app.Session.Snapshot.State != PlaybackState.Streaming)
+            await resumed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var starts = engine.Commands.Count(command => command.Text("command") == "start");
+        var stateAfter = app.Session.Snapshot.State;
+        var order = stopDuringSave ? "during-save" : "before-apply";
+        if (starts != (stopDuringSave ? 1 : 2) ||
+            stateAfter != (stopDuringSave ? PlaybackState.Idle : PlaybackState.Streaming))
+            throw new InvalidOperationException($"Stop {order}: saved auto-connect={store.Saved.AutoConnectOnDiscover}, engine starts={starts}, state={stateAfter}.");
+        checks.Add($"Stop {order} preserved the newer intent; engine starts={starts}.");
     }
 
     private static async Task VerifyAsync(string change, List<string> checks)
