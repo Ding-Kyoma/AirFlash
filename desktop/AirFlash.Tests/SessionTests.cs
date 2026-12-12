@@ -1363,6 +1363,33 @@ public sealed class SessionTests
         second.Emit("error", session: first.Session, message: "stale"); second.Emit("streaming"); await Until(() => controller.Snapshot.State == PlaybackState.Streaming); Assert.Equal("b", controller.Snapshot.Receiver!.Id);
     }
     [Fact]
+    public async Task ShutdownClosesAdmissionEvenWhenReplacementIsWaitingForCleanup()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = new FakeConnection { BlockDispose = release };
+        var factory = new FakeFactory(first, new FakeConnection(), new FakeConnection());
+        var limit = TimeSpan.FromSeconds(5);
+        await using var controller = new SessionController(factory, new FakeAudio(),
+            timing: Fast with { Read = limit }, sessionRecords: _ => { });
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var replacement = controller.StartAsync(Pod("next"), Settings());
+        try
+        {
+            await first.Disposing.Task.WaitAsync(limit);
+            controller.BeginShutdown();
+        }
+        finally { release.TrySetResult(); }
+        await replacement.WaitAsync(limit);
+        Assert.True(first.Disposed);
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        await controller.PairAsync(Pod(), Settings(), (_, _) => throw new InvalidOperationException("Unexpected prompt."));
+        Assert.False(await controller.TryStartAutomaticAsync(controller.CaptureAutomaticRequest(), Pod(), Settings()));
+        await controller.StartAsync(Pod(), Settings());
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        Assert.Equal(1, factory.OpenCount);
+    }
+    [Fact]
     public async Task SwitchDuringFailureWaitsForDispose()
     {
         var first = new FakeConnection { BlockDispose = new(TaskCreationOptions.RunContinuationsAsynchronously) }; var second = new FakeConnection(); await using var controller = new SessionController(new FakeFactory(first, second), new FakeAudio(), timing: Fast);

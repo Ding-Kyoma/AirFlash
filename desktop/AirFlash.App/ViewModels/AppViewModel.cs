@@ -549,7 +549,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private void SessionChanged(SessionSnapshot snapshot) => _dispatcher.BeginInvoke(() => ApplySessionSnapshot(snapshot));
     private void ApplySessionSnapshot(SessionSnapshot snapshot)
     {
-        if (_closing || !ReferenceEquals(snapshot, Session.Snapshot)) return;
+        if (_disposeTask is not null || !ReferenceEquals(snapshot, Session.Snapshot)) return;
         var title = StatusTitle; var detail = StatusDetail; var errors = ErrorDetails; var hint = ActionHint;
         var previous = _snapshot;
         _snapshot = snapshot;
@@ -611,7 +611,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         Session.InvalidateAutomaticRequests();
-        if (_closing || IsStopping) return;
+        if (IsStopping) return;
         if (_snapshot.IsActive && _snapshot.Receiver?.Id == receiver.Id) { await StopAsync(); return; }
         if (!MuteReady) return;
         if (_closing || _resetting || !EngineReady || Session.NeedsCleanup) return;
@@ -834,6 +834,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
                 SettingsChanged?.Invoke();
                 if (!CatalogEqual(oldCatalog, AllReceivers)) CatalogChanged?.Invoke();
             }
+            // Quit waits for the accepted save, but must not start another worker.
+            if (_closing) return new(merged, null);
             progress?.Invoke(L.Get("Updating audio…"));
             string? audioError = null;
             try
@@ -887,7 +889,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             Notify(nameof(Settings)); Notify(nameof(MasterVolume)); Notify(nameof(LatencyMode));
             _restart.Schedule();
             _resetCompleted = true;
-            _closing = true;
+            BeginShutdown();
             SettingsChanged?.Invoke(); CatalogChanged?.Invoke();
         }
         catch (Exception error)
@@ -916,11 +918,18 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         AppPaths.Log($"Diagnostics exported to {path}");
         return path;
     }
+    internal void BeginShutdown()
+    {
+        if (_closing) return;
+        _closing = true;
+        Session.BeginShutdown();
+        _volumeTimer.Stop(); _autoTimer.Stop(); _startupDiscoveryTimer.Stop(); _discoverySearchTimer.Stop();
+        RefreshStopUi();
+    }
     public ValueTask DisposeAsync() => new(_disposeTask ??= DisposeCoreAsync());
     private async Task DisposeCoreAsync()
     {
-        Session.InvalidateAutomaticRequests();
-        _closing = true; Updates.Dispose(); _volumeTimer.Stop(); _autoTimer.Stop(); _startupDiscoveryTimer.Stop(); _discoverySearchTimer.Stop(); _discovery.Dispose();
+        BeginShutdown(); Updates.Dispose(); _discovery.Dispose();
         if (_recovery is not null) _recovery.RecoveryChanged -= RecoveryChanged;
         _nowPlayingStop.Cancel();
         await _nowPlayingWork;
@@ -984,7 +993,7 @@ public sealed class ReceiverViewModel : ObservableObject
     public bool IsStopping => _app.IsStopping && _app.Snapshot.Receiver?.Id == Receiver.Id;
     public bool NeedsDisconnect => Active || _app.Session.NeedsCleanup && _app.Snapshot.Receiver?.Id == Receiver.Id;
     public System.Windows.Input.ICommand PlaybackCommand => NeedsDisconnect ? _app.StopCommand : ToggleCommand;
-    public bool CanPlay => !_app.IsStopping && !_app.Session.NeedsCleanup && (Active || _app.EngineReady && _app.MuteReady && Receiver.Online && Receiver.Complete);
+    public bool CanPlay => !_app.IsStopping && !_app.Session.NeedsCleanup && (Active || !_app.IsClosing && _app.EngineReady && _app.MuteReady && Receiver.Online && Receiver.Complete);
     public string PlayHint => IsStopping ? L.Get("Disconnecting…") : NeedsDisconnect ? L.Get("Stop playback / disconnect") : L.Get("Play on this device");
     public string StateText => (NeedsDisconnect ? _app.StatusTitle : !Receiver.Online ? L.Get("Offline") : !Receiver.Complete ? (Receiver.GroupMode == "multi_room" ? L.Get("Waiting for other members") : L.Get("Waiting for the other member")) : L.Get("Disconnected")) + (Receiver.IsGroup ? $" · {Receiver.GroupDisplayMemberCount}/{(Receiver.IsSoftwareGroup && Receiver.GroupMode == "multi_room" ? Receiver.Members.Length : 2)}" : "");
     public AsyncCommand ToggleCommand { get; }

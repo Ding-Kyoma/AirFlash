@@ -14,6 +14,55 @@ internal static class UiAutomaticAdmission
             await VerifyAsync(change, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: false, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: true, checks);
+        await VerifyQuitDuringApplyAsync(checks);
+    }
+
+    private static async Task VerifyQuitDuringApplyAsync(List<string> checks)
+    {
+        var dispatcher = Application.Current.Dispatcher;
+        var limit = TimeSpan.FromSeconds(6);
+        var store = new MemoryStore();
+        var receiver = new Receiver("candidate", "Candidate", "192.0.2.1");
+        var discovery = new MockDiscovery { Items = [receiver] };
+        var engine = new MockFactory();
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), engine, dispatcher);
+        var catalog = Signal();
+        app.CatalogChanged += () => catalog.TrySetResult();
+        discovery.Publish();
+        await catalog.Task.WaitAsync(limit);
+        var started = Signal();
+        app.Session.Changed += state => { if (state.State == PlaybackState.Streaming) started.TrySetResult(); };
+        await app.ToggleAsync(receiver);
+        await started.Task.WaitAsync(limit);
+        await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+        var owner = app.Session.CaptureAutomaticRequest().Generation;
+        using var editor = new SettingsViewModel(app);
+        editor.Draft.LatencyMode = "custom";
+        editor.Draft.CustomBufferMs = 150;
+        editor.Draft.AutoConnectOnDiscover = true;
+        var entered = store.SaveEntered = Signal();
+        var release = store.SaveGate = Signal();
+        var apply = editor.ApplyAsync();
+        try
+        {
+            await entered.Task.WaitAsync(limit);
+            app.BeginShutdown();
+            if (editor.ApplicationCompleted.IsCompleted || !app.IsClosing)
+                throw new InvalidOperationException("Quit must close admission before waiting for Apply.");
+        }
+        finally { release.TrySetResult(); }
+        if (!await apply.WaitAsync(limit) || store.Saved.LatencyMode != "custom" || app.Settings.CustomBufferMs != 150)
+            throw new InvalidOperationException("Quit lost a settings save already in progress.");
+        var row = app.Receivers.Single(r => r.Receiver.Id == receiver.Id);
+        if (app.Session.CaptureAutomaticRequest().Generation != owner || app.Snapshot.State != PlaybackState.Streaming
+            || row.PlaybackCommand != app.StopCommand || !row.PlaybackCommand.CanExecute(null))
+            throw new InvalidOperationException("Apply replaced the active connection or hid Stop during Quit.");
+        await app.StopAsync().WaitAsync(limit);
+        await app.TryAutoConnectAsync();
+        await app.ToggleAsync(receiver);
+        if (app.Snapshot.State != PlaybackState.Idle || row.PlaybackCommand.CanExecute(null) || engine.CreatedCount != 1)
+            throw new InvalidOperationException("Playback was readmitted during Quit.");
+        checks.Add("Quit preserves the pending save and Stop without admitting replacement playback");
     }
 
     private static async Task VerifyStopAndApplyAsync(bool stopDuringSave, List<string> checks)

@@ -29,9 +29,21 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private readonly SemaphoreSlim _serial = new(1, 1);
     // This intent changes synchronously on a user's command, even when the command is queued behind _serial.
     private long _explicitIntent;
+    private bool _admissionClosed;
     public readonly record struct AutomaticRequest(long Generation, long ExplicitIntent);
     public AutomaticRequest CaptureAutomaticRequest() { lock (_sync) return new(_generation, _explicitIntent); }
     public void InvalidateAutomaticRequests() { lock (_sync) ++_explicitIntent; }
+    // Quit can wait for a settings save. Close admission now, keeping Stop
+    // available until the current worker and its audio cleanup are joined.
+    public void BeginShutdown()
+    {
+        lock (_sync)
+        {
+            if (_admissionClosed) return;
+            _admissionClosed = true;
+            ++_explicitIntent;
+        }
+    }
 
     private long _soundGlowSequence;
     private bool _soundGlowSupported;
@@ -425,7 +437,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         {
             lock (_sync)
             {
-                if (_generation != request.Generation || _snapshot.State is not (PlaybackState.Idle or PlaybackState.Error)
+                if (_admissionClosed || _generation != request.Generation || _snapshot.State is not (PlaybackState.Idle or PlaybackState.Error)
                     || NeedsCleanup || _manualRecoveryRequired || !CurrentRequest()) return false;
             }
             ValidateStart(receiver, settings);
@@ -462,7 +474,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     {
         lock (_sync)
         {
-            if (_manualRecoveryRequired && intent == SessionStartIntent.Automatic || automaticRequest?.Invoke() == false) return false;
+            if (_admissionClosed || _manualRecoveryRequired && intent == SessionStartIntent.Automatic || automaticRequest?.Invoke() == false) return false;
         }
         EnsureMuteReady(settings);
         log?.Invoke($"Session start reason={reason}; changed_fields={string.Join(",", changedFields ?? [])}");
@@ -473,19 +485,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             Publish(_generation, PlaybackState.Idle);
             EnsureMuteReady(settings);
         }
-        lock (_sync) { if (intent == SessionStartIntent.Manual) _manualRecoveryRequired = false; }
         long epoch;
         CancellationTokenSource? lifetime = null;
         lock (_sync)
         {
             // Cleanup may have yielded to an explicit command or a change in candidate eligibility.
-            if (automaticRequest?.Invoke() == false)
+            if (_admissionClosed || automaticRequest?.Invoke() == false)
             {
                 _receiver = null;
                 epoch = _generation;
             }
             else
             {
+                if (intent == SessionStartIntent.Manual) _manualRecoveryRequired = false;
                 _settings = settings.Clone(); _receiver = receiver;
                 epoch = ++_generation;
                 _diagnostics = new(); _warnings.Clear(); _snapshot = new(PlaybackState.Idle); _lastDiagnostic = null; _adaptive.Reset();
@@ -1552,6 +1564,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     public async ValueTask DisposeAsync()
     {
+        BeginShutdown();
         lock (_sync) { _equalizerDisposed = true; _equalizerEdit?.Cancel(); _equalizerEdit = null; _equalizerEditTask = null; }
         await StopAsync().ConfigureAwait(false);
         _serial.Dispose();
