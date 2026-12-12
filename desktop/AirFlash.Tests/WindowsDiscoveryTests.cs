@@ -137,6 +137,62 @@ public sealed class WindowsDiscoveryTests
         Assert.Equal(new uint[] { 0, 0, 22, 22 }, api.Browsers.Select(b => b.Index).ToArray());
     }
 
+    [Fact]
+    public void PeriodicAdapterCheckDoesNotDelayExpiryOrResolveCancellation()
+    {
+        var time = new ManualTime(); var api = new FakeDns(); Action? duringProbe = null;
+        using var discovery = Create(api, time, () =>
+        {
+            duringProbe?.Invoke();
+            return [new("wifi", "Wi-Fi", "Wi-Fi", "192.0.2.2", true, 17)];
+        });
+        discovery.SetInterface("wifi"); discovery.Start();
+        time.Advance(TimeSpan.FromSeconds(17));
+        api.Browsers[0].Announce(0, new DnsAnnouncement(Name, 5));
+        api.Resolvers[0].Resolve(0, Record());
+        api.Browsers[0].Announce(0, new DnsAnnouncement("Waiting." + Type, 120));
+        Assert.Equal(1, discovery.Snapshot.CachedRecords);
+        duringProbe = () =>
+        {
+            duringProbe = null;
+            time.Advance(TimeSpan.FromSeconds(2));
+            discovery.Tick();
+            Assert.Equal(1, api.Resolvers[1].Stops);
+            Assert.Equal(0, discovery.Snapshot.CachedRecords);
+            Assert.Equal(2, api.Resolvers.Count);
+        };
+        time.Advance(TimeSpan.FromSeconds(3));
+        discovery.Tick();
+        Assert.Null(duringProbe);
+        time.Advance(TimeSpan.FromSeconds(1));
+        discovery.Tick();
+        Assert.Equal(3, api.Resolvers.Count);
+        Assert.All(api.Resolvers, resolver => Assert.Equal(17u, resolver.Index));
+    }
+
+    [Fact]
+    public void RestartRetiresPreviousQueriesBeforeReadingTheNewAdapter()
+    {
+        var api = new FakeDns(); Action? duringProbe = null;
+        using var discovery = Create(api, adapters: () =>
+        {
+            duringProbe?.Invoke();
+            return [new("wired", "LAN", "LAN", "192.0.2.3", true, 22)];
+        });
+        discovery.Start();
+        api.Browsers[0].Announce(0, new DnsAnnouncement(Name, 120));
+        var previous = api.Operations.ToArray();
+        duringProbe = () =>
+        {
+            duringProbe = null;
+            Assert.All(previous, operation => Assert.Equal(1, operation.Stops));
+            Assert.Equal(previous.Length, api.Operations.Count);
+        };
+        discovery.SetInterface("wired");
+        Assert.Null(duringProbe);
+        Assert.Equal(new uint[] { 0, 0, 22, 22 }, api.Browsers.Select(b => b.Index).ToArray());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -121,9 +121,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
             _started = false; ++_epoch;
             _interfaceIndex = null; _checkingAdapter = false;
             timer = _timer; _timer = null;
-            foreach (var owner in _owners.Values) RetireLocked(owner, work);
-            _pending.Clear(); _advertised.Clear(); _concurrencyReported = false;
-            foreach (var browser in _browsers.Values) browser.Owner = null;
+            RetireQueriesLocked(work);
             if (_enableInfrastructure)
             {
                 NetworkChange.NetworkAddressChanged -= NetworkChanged;
@@ -139,6 +137,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
 
     private void Restart(long? expectedEpoch = null)
     {
+        var work = new Work();
         string selected; long epoch;
         lock (_sync)
         {
@@ -147,9 +146,20 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
             epoch = ++_epoch;
             _interfaceIndex = null;
             _checkingAdapter = true;
+            RetireQueriesLocked(work);
         }
+        // The old adapter is no longer authoritative. Request cancellation before
+        // a potentially slow enumeration, retaining each owner until settlement.
+        if (work.Cancels.Count != 0) Run(work);
         var (index, error) = ReadInterface(selected);
         CompleteRestart(epoch, index, error);
+    }
+
+    private void RetireQueriesLocked(Work work)
+    {
+        foreach (var owner in _owners.Values) RetireLocked(owner, work);
+        _pending.Clear(); _advertised.Clear(); _concurrencyReported = false;
+        foreach (var browser in _browsers.Values) browser.Owner = null;
     }
 
     private (uint? Index, string? Error) ReadInterface(string selected)
@@ -165,14 +175,13 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
         {
             if (_disposed || !_started || epoch != _epoch) return;
             _checkingAdapter = false; _interfaceIndex = index; _nextAdapterCheck = Now + _policy.RefreshInterval;
-            foreach (var owner in _owners.Values) RetireLocked(owner, work);
-            _pending.Clear(); _advertised.Clear(); _concurrencyReported = false;
+            RetireQueriesLocked(work);
             // Cached entries remain visible on resume until advertised again.
             foreach (var name in _records.Keys.ToArray())
                 _records[name] = _records[name] with { Expires = Now + TimeSpan.FromSeconds(10) };
             foreach (var browser in _browsers.Values)
             {
-                browser.Owner = null; browser.Failures = 0; browser.NextAttempt = Now;
+                browser.Failures = 0; browser.NextAttempt = Now;
             }
             if (error is not null) work.Errors.Add(new(error));
             if (index is null) work.Errors.Add(new(L.Get("The selected network interface is unavailable. Discovery is paused.")));
@@ -186,9 +195,11 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
         string selected; uint? previous; long epoch; bool checkAdapter;
         lock (_sync)
         {
-            if (_disposed || !_started || _checkingAdapter) return;
+            // A periodic check blocks new work, but deadlines on the current
+            // interface still run. A restart has already retired that interface.
+            if (_disposed || !_started || (_checkingAdapter && _interfaceIndex is null)) return;
             selected = _interfaceId; previous = _interfaceIndex; epoch = _epoch;
-            checkAdapter = Now >= _nextAdapterCheck;
+            checkAdapter = !_checkingAdapter && Now >= _nextAdapterCheck;
             if (checkAdapter) _checkingAdapter = true;
         }
         if (checkAdapter)
