@@ -240,11 +240,7 @@ public partial class App : Application
     private static async Task<int> DiscoveryCheckAsync(string[] args)
     {
         using var discovery = new WindowsDiscovery();
-        IReadOnlyList<Receiver> receivers = []; var errors = new List<string>();
-        discovery.Changed += value => receivers = value;
-        discovery.Failed += error => { lock (errors) errors.Add(error); };
-        discovery.Start(); await Task.Delay(TimeSpan.FromSeconds(8));
-        WriteOutput(args, new { ok = errors.Count == 0, receivers, errors }); return errors.Count == 0 ? 0 : 1;
+        return await DiscoveryCheck.RunAsync(discovery, () => Task.Delay(TimeSpan.FromSeconds(8)), report => WriteOutput(args, report));
     }
     internal static void WriteOutput(string[] args, object value, JsonSerializerOptions? options = null)
     {
