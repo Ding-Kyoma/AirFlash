@@ -13,6 +13,7 @@
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
     <ProjectReference Include="../AirFlash.Core/AirFlash.Core.csproj"/>
+    <Compile Include="../AirFlash.App/ViewModels/ErrorDetailsText.cs" Link="ErrorDetailsText.cs"/>
     <Compile Include="../AirFlash.App/Ui/VolumeSliderMath.cs" Link="VolumeSliderMath.cs"/>
     <Compile Include="../AirFlash.App/Input/MediaKeys.cs" Link="MediaKeys.cs"/>
     <Compile Include="../AirFlash.App/Services/TrayRegistration.cs" Link="TrayRegistration.cs"/>

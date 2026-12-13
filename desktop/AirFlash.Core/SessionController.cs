@@ -19,6 +19,7 @@ public sealed record SessionSnapshot(PlaybackState State, Receiver? Receiver = n
     public LatencyRuntime? Latency { get; init; }
     public int? PendingLatency { get; init; }
     public string ActionHint { get; init; } = "";
+    public EngineNotice? CurrentFault { get; init; }
 }
 public sealed record SessionTiming(TimeSpan Connect, TimeSpan Read, TimeSpan Pin, TimeSpan Retry)
 {
@@ -899,7 +900,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         // count and the compact sequence) instead of only the latest reason.
         var reconnects = 0;
         var transportFaults = new List<string>();
-        var recovering = false;
+        EngineNotice? retryFault = null;
+        var hasStreamed = false;
         while (!cancellation.IsCancellationRequested)
         {
             // A new process must not replace a mute obligation left by cleanup.
@@ -943,7 +945,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 try
                 {
                     lock (_sync) { if (epoch == _generation) { _diagnostics = _diagnostics with { Transport = null, Warnings = [], Negotiated = [], ClockStatus = null }; _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear(); foreach (var member in receiver.Members) _memberHosts[member.Id] = member.IsGroup ? member.Id : hosts[member.Id]; _volumeEdit?.Cancel(); _snapshot = _snapshot with { Metrics = null }; } }
-                    Publish(epoch, PlaybackState.Connecting, attempts > 0 ? L.Format("Reconnecting ({0}/{1})", attempts, settings.MaxReconnectAttempts) : L.Get("Connecting…"));
+                    Publish(epoch, PlaybackState.Connecting, retryFault is not null ? L.Format("Reconnecting ({0}/{1})", attempts, settings.MaxReconnectAttempts) : L.Get("Connecting…"), failure: retryFault);
                     var deadline = DateTime.UtcNow + _timing.Connect;
                     await connection.SendAsync(session, "hello", null, cancellation).ConfigureAwait(false);
                     var hello = await ReadEventAsync(connection, session, _timing.Connect, cancellation).ConfigureAwait(false);
@@ -1103,7 +1105,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         if (kind == "streaming")
                         {
                             counterHistory.Begin(diagnosticAttempt, item.Integer("session_epoch"));
-                            recovering = false;
+                            retryFault = null;
+                            hasStreamed = true;
                             AcceptLatency(item);
                             startedAt = Stopwatch.GetTimestamp();
                             lock (_sync)
@@ -1121,7 +1124,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         else if (kind == "standby")
                         {
                             counterHistory.End();
-                            recovering = false;
+                            retryFault = null;
                             recoveryHealth.ResetStability();
                             lock (_sync) _adaptive.Suspend();
                             startedAt = Stopwatch.GetTimestamp();
@@ -1140,7 +1143,10 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             recoveryHealth.BeginAttempt(hosts.Values);
                             lock (_sync) _adaptive.Resume(_adaptiveInitial);
                             startedAt = 0; deadline = DateTime.UtcNow + _timing.Connect;
-                            Publish(epoch, PlaybackState.Connecting, L.Get("Audio detected; reconnecting…"));
+                            // The engine also emits resuming when it first detects audio.
+                            var status = retryFault is not null ? Snapshot.Message
+                                : hasStreamed ? L.Get("Audio detected; reconnecting…") : L.Get("Connecting…");
+                            Publish(epoch, PlaybackState.Connecting, status, failure: retryFault);
                         }
                         else if (kind == "device_volume" && AcceptsVolumeReads() && receiver.IsSoftwareGroup)
                         {
@@ -1306,9 +1312,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     log?.Invoke($"Session automatic recovery blocked; code={notice.Code}; manual_reconnect_required=true");
                     return;
                 }
-                var recoveryAllowed = _settings.ForceReconnect || receiver.IsSoftwareGroup || notice.Code is "timeline_expired" or "clock_lost" or "adaptive_rebuild" || (recovering && (notice.Code is "host_error" or "network_error" || notice.Retryable == true));
+                var recoveryAllowed = _settings.ForceReconnect || receiver.IsSoftwareGroup || notice.Code is "timeline_expired" or "clock_lost" or "adaptive_rebuild" || (retryFault is not null && (notice.Code is "host_error" or "network_error" || notice.Retryable == true));
                 if (!recoveryAllowed || attempts > _settings.MaxReconnectAttempts || notice.Retryable == false || notice.Retryable is null && IsAuthenticationFailure(error.Message)) return;
-                recovering = true;
+                retryFault = notice;
                 // This is the one reconnect notion the desktop already has; the
                 // companion record only reports it, it does not add a second one.
                 ++reconnects;
@@ -1316,7 +1322,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             }
             var delay = TimeSpan.FromMilliseconds(Math.Min(_timing.Retry.TotalMilliseconds * Math.Pow(2, attempts - 1), 8000));
             log?.Invoke($"Session reconnect reason=transport_fault; code={_diagnostics.LastFault?.Code}; attempt={attempts}; delay_ms={delay.TotalMilliseconds}");
-            Publish(epoch, PlaybackState.Connecting, L.Format("Disconnected; reconnecting ({0}/{1})", attempts, _settings.MaxReconnectAttempts));
+            Publish(epoch, PlaybackState.Connecting, L.Format("Disconnected; reconnecting ({0}/{1})", attempts, _settings.MaxReconnectAttempts), failure: retryFault);
             await Task.Delay(delay, cancellation).ConfigureAwait(false);
             lock (_sync) { if (epoch == _generation) _diagnostics = _diagnostics with { ReconnectCount = _diagnostics.ReconnectCount + 1 }; }
         }
@@ -1540,12 +1546,12 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         lock (_sync)
         {
             if (epoch != _generation) return;
-            // LastFault survives stops and reconnects for diagnostics. Only the
-            // current failure (or a refresh of that same error) owns its hint.
-            var hint = state != PlaybackState.Error ? "" : failure is not null
-                ? GateFailure.ActionHint(failure) ?? ""
-                : _snapshot.Generation == epoch && _snapshot.State == state && _snapshot.Message == message ? _snapshot.ActionHint : "";
-            snapshot = new(state, _receiver, message, metrics ?? _snapshot.Metrics, _receiver is null ? 0 : _adaptive.Current > 0 ? _adaptive.Current : _settings.Latency(_receiver), _diagnostics, _receiver is null ? 0 : _snapshot.StreamRate, _deviceVolume, new Dictionary<string, DeviceVolumeState>(_memberVolumes)) { Generation = epoch, Latency = _adaptive.Runtime, PendingLatency = _adaptive.Pending?.Action.Target, ActionHint = hint };
+            // Refreshing metrics must preserve the current error. Diagnostics.LastFault
+            // also survives recovery and therefore cannot identify that error.
+            if (_snapshot.Generation == epoch && _snapshot.State == state && _snapshot.Message == message)
+                failure ??= _snapshot.CurrentFault;
+            var hint = state == PlaybackState.Error && failure is not null ? GateFailure.ActionHint(failure) ?? "" : "";
+            snapshot = new(state, _receiver, message, metrics ?? _snapshot.Metrics, _receiver is null ? 0 : _adaptive.Current > 0 ? _adaptive.Current : _settings.Latency(_receiver), _diagnostics, _receiver is null ? 0 : _snapshot.StreamRate, _deviceVolume, new Dictionary<string, DeviceVolumeState>(_memberVolumes)) { Generation = epoch, Latency = _adaptive.Runtime, PendingLatency = _adaptive.Pending?.Action.Target, ActionHint = hint, CurrentFault = failure };
             _snapshot = snapshot;
         }
         Changed?.Invoke(snapshot);

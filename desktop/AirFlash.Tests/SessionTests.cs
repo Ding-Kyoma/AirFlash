@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Threading.Channels;
+using AirFlash.App.ViewModels;
 using AirFlash.Core;
 using Xunit;
 namespace AirFlash.Tests;
@@ -1803,6 +1804,63 @@ public sealed class SessionTests
         await Until(() => controller.Snapshot.Diagnostics?.Transport is not null); Assert.Equal(2, controller.Snapshot.Diagnostics!.TransportBeforeFault!.SenderLateRecoveries);
         await controller.StartAsync(Pod("new"), settings); await Until(() => factory.OpenCount == 3 && controller.Snapshot.State == PlaybackState.Streaming);
         Assert.Equal(0, controller.Snapshot.Diagnostics!.ReconnectCount); Assert.Null(controller.Snapshot.Diagnostics.LastFault);
+    }
+    [Fact]
+    public async Task RetryDetailsSurviveBackoffAndMetricsButExpireWhenPlaybackRecovers()
+    {
+        var first = new FakeConnection(false);
+        var second = new FakeConnection(false);
+        var factory = new FakeFactory(first, second);
+        var timeout = TimeSpan.FromSeconds(5);
+        await using var controller = new SessionController(factory, new FakeAudio(),
+            timing: Fast with { Connect = timeout, Read = timeout }, sessionRecords: _ => { });
+        var backoff = new TaskCompletionSource<SessionSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += snapshot =>
+        {
+            if (snapshot.State == PlaybackState.Connecting && snapshot.Diagnostics?.LastFault is not null && factory.OpenCount == 1)
+                backoff.TrySetResult(snapshot);
+        };
+        await controller.StartAsync(Pod(), Settings());
+        await first.Started.Task.WaitAsync(timeout);
+        first.Emit("streaming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        first.EmitData(new { @event = "error", code = "clock_lost", channel = "clock", message = "Synthetic clock failure", retryable = true });
+        var waiting = await backoff.Task.WaitAsync(timeout);
+        var fault = Assert.IsType<EngineNotice>(waiting.Diagnostics?.LastFault);
+        Assert.Equal(fault.Detail, ErrorDetailsText.For(waiting, ""));
+
+        await second.Started.Task.WaitAsync(timeout);
+        var status = controller.Snapshot.Message;
+        Assert.Equal(fault.Detail, ErrorDetailsText.For(controller.Snapshot, ""));
+        second.Emit("resuming");
+        second.Emit("capture_metrics", metrics: new { underrun_packets = 7 });
+        await Until(() => controller.Snapshot.Metrics?.Underruns == 7);
+        Assert.Equal(status, controller.Snapshot.Message);
+        Assert.Equal(fault.Detail, ErrorDetailsText.For(controller.Snapshot, ""));
+
+        second.Emit("streaming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Empty(ErrorDetailsText.For(controller.Snapshot, ""));
+        second.Emit("standby");
+        await Until(() => controller.Snapshot.State == PlaybackState.Standby);
+        second.Emit("resuming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Connecting);
+        Assert.Equal(L.Get("Audio detected; reconnecting…"), controller.Snapshot.Message);
+        Assert.Equal(fault, controller.Snapshot.Diagnostics?.LastFault);
+        Assert.Empty(ErrorDetailsText.For(controller.Snapshot, ""));
+    }
+    [Fact]
+    public async Task FirstAudioAfterWaitingIsAnInitialConnection()
+    {
+        var first = new FakeConnection(false);
+        await using var controller = new SessionController(new FakeFactory(first), new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        await controller.StartAsync(Pod(), Settings());
+        await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        first.Emit("standby");
+        await Until(() => controller.Snapshot.State == PlaybackState.Standby);
+        first.Emit("resuming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Connecting);
+        Assert.Equal(L.Get("Connecting…"), controller.Snapshot.Message);
     }
     [Fact]
     public async Task StructuredNonretryableFaultDoesNotDependOnMessageText()
