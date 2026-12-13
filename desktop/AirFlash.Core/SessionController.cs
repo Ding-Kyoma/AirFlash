@@ -29,9 +29,21 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private readonly SemaphoreSlim _serial = new(1, 1);
     // This intent changes synchronously on a user's command, even when the command is queued behind _serial.
     private long _explicitIntent;
+    private bool _admissionClosed;
     public readonly record struct AutomaticRequest(long Generation, long ExplicitIntent);
     public AutomaticRequest CaptureAutomaticRequest() { lock (_sync) return new(_generation, _explicitIntent); }
     public void InvalidateAutomaticRequests() { lock (_sync) ++_explicitIntent; }
+    // Quit can wait for a settings save. Close admission now, keeping Stop
+    // available until the current worker and its audio cleanup are joined.
+    public void BeginShutdown()
+    {
+        lock (_sync)
+        {
+            if (_admissionClosed) return;
+            _admissionClosed = true;
+            ++_explicitIntent;
+        }
+    }
 
     private long _soundGlowSequence;
     private bool _soundGlowSupported;
@@ -425,7 +437,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         {
             lock (_sync)
             {
-                if (_generation != request.Generation || _snapshot.State is not (PlaybackState.Idle or PlaybackState.Error)
+                if (_admissionClosed || _generation != request.Generation || _snapshot.State is not (PlaybackState.Idle or PlaybackState.Error)
                     || NeedsCleanup || _manualRecoveryRequired || !CurrentRequest()) return false;
             }
             ValidateStart(receiver, settings);
@@ -462,7 +474,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     {
         lock (_sync)
         {
-            if (_manualRecoveryRequired && intent == SessionStartIntent.Automatic || automaticRequest?.Invoke() == false) return false;
+            if (_admissionClosed || _manualRecoveryRequired && intent == SessionStartIntent.Automatic || automaticRequest?.Invoke() == false) return false;
         }
         EnsureMuteReady(settings);
         log?.Invoke($"Session start reason={reason}; changed_fields={string.Join(",", changedFields ?? [])}");
@@ -473,19 +485,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             Publish(_generation, PlaybackState.Idle);
             EnsureMuteReady(settings);
         }
-        lock (_sync) { if (intent == SessionStartIntent.Manual) _manualRecoveryRequired = false; }
         long epoch;
         CancellationTokenSource? lifetime = null;
         lock (_sync)
         {
             // Cleanup may have yielded to an explicit command or a change in candidate eligibility.
-            if (automaticRequest?.Invoke() == false)
+            if (_admissionClosed || automaticRequest?.Invoke() == false)
             {
                 _receiver = null;
                 epoch = _generation;
             }
             else
             {
+                if (intent == SessionStartIntent.Manual) _manualRecoveryRequired = false;
                 _settings = settings.Clone(); _receiver = receiver;
                 epoch = ++_generation;
                 _diagnostics = new(); _warnings.Clear(); _snapshot = new(PlaybackState.Idle); _lastDiagnostic = null; _adaptive.Reset();
@@ -888,6 +900,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     private static bool UsesAdaptive(AppSettings settings, Receiver receiver) => !LatencyPolicy.Forced(settings, receiver)
         && receiver.LatencySettingsIds.All(id => (settings.ReadOptions(id).LatencyMode ?? settings.LatencyMode) == LatencyPolicy.Mode);
+    // An admitted worker can open more than one process (pairing or retry).
+    // Serialize admission with Quit, without holding the lock during process startup.
+    private bool EndIfShuttingDown(long epoch)
+    {
+        lock (_sync)
+        {
+            if (epoch != _generation) return true;
+            if (!_admissionClosed) return false;
+            _receiver = null;
+        }
+        Publish(epoch, PlaybackState.Idle);
+        return true;
+    }
     private async Task RunStreamAsync(Receiver receiver, long epoch, SessionStartIntent intent, CancellationToken cancellation)
     {
         var attempts = 0;
@@ -902,6 +927,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         var recovering = false;
         while (!cancellation.IsCancellationRequested)
         {
+            if (EndIfShuttingDown(epoch)) return;
             // A new process must not replace a mute obligation left by cleanup.
             EnsureMuteReady(_settings);
             var attemptIntent = intent;
@@ -933,6 +959,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     hosts[member.Id] = host;
                     peers.Add(new { receiver_id = member.Id, host, port = member.Port, codecs = member.Codecs.Select(x => (int)x).ToArray(), profile = PeerProfile(receiver, member, settings) });
                 }
+                if (EndIfShuttingDown(epoch)) return;
                 await using var connection = factory.Open();
                 ++diagnosticAttempt;
                 counterHistory.End();
@@ -1325,6 +1352,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     {
         foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
         {
+            if (EndIfShuttingDown(epoch)) throw new PairCancelledException();
             await using var connection = factory.Open();
             var session = Guid.NewGuid().ToString("N");
             SetConnection(connection, session);
@@ -1552,6 +1580,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     public async ValueTask DisposeAsync()
     {
+        BeginShutdown();
         lock (_sync) { _equalizerDisposed = true; _equalizerEdit?.Cancel(); _equalizerEdit = null; _equalizerEditTask = null; }
         await StopAsync().ConfigureAwait(false);
         _serial.Dispose();

@@ -405,17 +405,22 @@ internal static class UiRegression
         discovery.Publish(); await Until(() => app.Snapshot.Receiver?.Id == "aabbccddee01");
         await Task.Delay(1200); await Pump();
         Check(engine.CreatedCount == 1 && app.Snapshot.State == PlaybackState.Error && app.Settings.LastReceiverId == "aabbccddee01", "identity promotion preserves failed automatic attempts and updates the error session", checks);
+        // The worker can fail before the dispatcher replaces the previous Error.
+        // Wait for the current attempt's terminal snapshot, even for the same receiver.
+        bool CurrentError(int attempts) => Volatile.Read(ref engine.CreatedCount) >= attempts
+            && app.Snapshot.State == PlaybackState.Error && ReferenceEquals(app.Snapshot, app.Session.Snapshot);
         discovery.Items = []; discovery.Publish(); await Until(() => app.AllReceivers.All(r => !r.Online));
         discovery.Items = ReceiverAggregator.Build([new ServiceRecord("Office._airplay._tcp.local", "_airplay._tcp.local", "127.0.0.1", 7000,
             new Dictionary<string, string> { ["deviceid"] = "AA:BB:CC:DD:EE:01" })]);
-        discovery.Publish(); await Until(() => engine.CreatedCount == 2 && app.Snapshot.State == PlaybackState.Error);
-        Check(app.AllReceivers.Single().Id == "aabbccddee01", "a real offline-to-online transition permits another automatic attempt", checks);
+        discovery.Publish(); await Until(() => CurrentError(2));
+        Check(engine.CreatedCount == 2 && app.Snapshot.Receiver?.Id == "aabbccddee01" && app.AllReceivers.Single().Id == "aabbccddee01",
+            "a real offline-to-online transition permits another automatic attempt", checks);
 
         var alternative = new Receiver("127.0.0.2:7000", "Alternative", "127.0.0.2");
         discovery.Items = [.. discovery.Items, alternative];
         discovery.Publish(); await Until(() => app.AllReceivers.Any(r => r.Id == alternative.Id));
         await app.TryAutoConnectAsync();
-        await Until(() => app.Snapshot.State == PlaybackState.Error);
+        await Until(() => CurrentError(3));
         Check(engine.CreatedCount == 3 && app.Snapshot.Receiver?.Id == alternative.Id && app.Settings.LastReceiverId == alternative.Id,
             "an attempted preferred receiver leaves an eligible alternative available for automatic playback", checks);
         await app.TryAutoConnectAsync();
