@@ -573,10 +573,11 @@ internal static class UiSmoke
             var draft = app.Settings.Clone();
             draft.SoftwareGroups.Single().RightId = "missing";
             draft.Options(receiver.Id).Hidden = true;
-            await app.ApplyAsync(app.Settings, draft);
+            var result = await app.ApplyAsync(app.Settings, draft);
             await Pump();
-            Check(store.Saved.SoftwareGroups.Single().RightId == "missing" && app.Session.NeedsCleanup
-                && engine.DisposedCount == 0 && app.Receivers.Single() == row,
+            Check(result.AudioError is null && store.Saved.SoftwareGroups.Single().RightId == "missing"
+                && store.Saved.ReadOptions(receiver.Id).Hidden && app.Session.NeedsCleanup
+                && engine.CreatedCount == 1 && engine.DisposedCount == 0 && app.Receivers.Single() == row,
                 "a group edit saves without consuming the pending cleanup retry", checks);
             var stop = Descendants(panel).OfType<Button>().Single(b => ReferenceEquals(b.DataContext, row) && b.Command == app.StopCommand);
             var status = (TextBlock)panel.FindName("StatusDetailText");
