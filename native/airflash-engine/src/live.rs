@@ -950,9 +950,18 @@ impl RebindBudget {
 enum ProbeInput {
     Idle,
     Audible,
-    /// Nothing arrived past `NO_PACKET_SILENCE_AFTER`, or every delivered
-    /// sample was zero. The endpoint is either gone or intentionally muted.
-    Muted,
+    DigitalSilence,
+    Missing,
+}
+impl ProbeInput {
+    fn from_capture(packets: usize, audio: bool, since_packet: Duration) -> Self {
+        match (packets, audio) {
+            (0, _) if since_packet > NO_PACKET_SILENCE_AFTER => Self::Missing,
+            (0, _) => Self::Idle,
+            (_, true) => Self::Audible,
+            (_, false) => Self::DigitalSilence,
+        }
+    }
 }
 /// Deliberately sticky silence gate. Clearing the budget on a single non-zero
 /// sample made a silent endpoint re-probe forever: every rebind delivered a
@@ -995,7 +1004,11 @@ impl SilenceProbe {
                 }
                 return false;
             }
-            ProbeInput::Muted => self.audible_since = None,
+            ProbeInput::DigitalSilence => {
+                self.interrupt();
+                return false;
+            }
+            ProbeInput::Missing => self.audible_since = None,
         }
         if !self.ever_audible {
             self.silent_since = None;
@@ -1019,6 +1032,13 @@ impl SilenceProbe {
         self.silent_since = Some(now);
         self.silent_probes = self.silent_probes.saturating_add(1);
         true
+    }
+
+    // Restart both observation windows when the source changes or delivers
+    // silence. Only sustained audible playback replenishes the probe budget.
+    fn interrupt(&mut self) {
+        self.silent_since = None;
+        self.audible_since = None;
     }
 }
 
@@ -1699,14 +1719,11 @@ fn capture(
             // renders zeros); reopening it recovers nothing and only replays the
             // stale loopback tail, which is how the 2026-11 rebind storm kept
             // itself alive at a 2.4 s cadence.
-            let absent = now.saturating_duration_since(last_packet) > NO_PACKET_SILENCE_AFTER;
-            let input = if audio {
-                ProbeInput::Audible
-            } else if packets == 0 && !absent {
-                ProbeInput::Idle
-            } else {
-                ProbeInput::Muted
-            };
+            let input = ProbeInput::from_capture(
+                packets,
+                audio,
+                now.saturating_duration_since(last_packet),
+            );
             if probe.observe(now, input) {
                 state.lock().unwrap().metrics.silent_probes += 1;
                 trigger = Some("silent_probe");
@@ -1715,6 +1732,7 @@ fn capture(
         let Some(reason) = trigger else {
             continue;
         };
+        probe.interrupt();
         // How long the endpoint had been quiet when the probe fired: the log line
         // separates a real loss from a probe that only replayed a stale tail.
         let silent_ms = now.saturating_duration_since(last_packet).as_millis();
@@ -1957,20 +1975,73 @@ pub(crate) mod tests {
         let mut probe = probe();
         // A stream that never produced audio is never probed, however long the
         // endpoint sits idle: a fresh loopback has no stale tail to replay.
-        for seconds in [0, 5, 30, 120] {
-            assert!(!probe.observe(start + Duration::from_secs(seconds), ProbeInput::Muted));
+        for seconds in [0, 5, 30, 45] {
+            assert!(!probe.observe(start + Duration::from_secs(seconds), ProbeInput::Missing));
         }
-        // Idle polls between packets must not move either timer.
-        assert!(!probe.observe(start + Duration::from_secs(1), ProbeInput::Idle));
-        // Thirty seconds of contiguous audio arm the probe; 29 is not enough.
+        // A break after 29 seconds leaves the probe unarmed even after a full missing window.
+        assert!(!probe.observe(start + Duration::from_secs(50), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(79), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(80), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(90), ProbeInput::Missing));
+        // Idle polls between packets must not reset the 30-second arming window.
         assert!(!probe.observe(start + Duration::from_secs(100), ProbeInput::Audible));
-        assert!(!probe.observe(start + Duration::from_secs(129), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(129), ProbeInput::Idle));
         assert!(!probe.observe(start + Duration::from_secs(130), ProbeInput::Audible));
         // Ten seconds of contiguous silence are required, not ten seconds since
         // the last audible packet.
-        assert!(!probe.observe(start + Duration::from_secs(131), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(140), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(141), ProbeInput::Muted));
+        assert!(!probe.observe(start + Duration::from_secs(131), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(140), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(141), ProbeInput::Missing));
+    }
+
+    #[test]
+    fn delivered_silence_keeps_the_binding_until_packets_actually_stop() {
+        let start = Instant::now();
+        let mut probe = probe();
+        let audible = ProbeInput::from_capture(1, true, Duration::ZERO);
+        let silence = ProbeInput::from_capture(1, false, Duration::ZERO);
+        let idle = ProbeInput::from_capture(0, false, NO_PACKET_SILENCE_AFTER);
+        let missing =
+            ProbeInput::from_capture(0, false, NO_PACKET_SILENCE_AFTER + Duration::from_millis(1));
+
+        assert!(!probe.observe(start, audible));
+        assert!(!probe.observe(start + SILENT_PROBE_REARM, audible));
+        assert!(!probe.observe(start + Duration::from_secs(31), missing));
+        for seconds in 32..=80 {
+            assert!(!probe.observe(start + Duration::from_secs(seconds), silence));
+        }
+        let last_packet = start + Duration::from_secs(80);
+        assert!(!probe.observe(last_packet + NO_PACKET_SILENCE_AFTER, idle));
+        let first_missing = last_packet + NO_PACKET_SILENCE_AFTER + Duration::from_millis(1);
+        assert!(!probe.observe(first_missing, missing));
+        assert!(!probe.observe(
+            last_packet + NO_PACKET_SILENCE_AFTER + SILENT_PROBE_WINDOW,
+            missing
+        ));
+        assert!(probe.observe(first_missing + SILENT_PROBE_WINDOW, missing));
+    }
+
+    #[test]
+    fn a_rebind_during_a_short_audible_burst_preserves_the_existing_cooldown() {
+        let start = Instant::now();
+        let mut probe = probe();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        probe.observe(at(0), ProbeInput::Audible);
+        probe.observe(at(30), ProbeInput::Audible);
+        assert!(!probe.observe(at(31), ProbeInput::Missing));
+        assert!(probe.observe(at(41), ProbeInput::Missing));
+
+        probe.observe(at(42), ProbeInput::Audible);
+        // The endpoint is invalidated. Reopening takes over 30 seconds, and
+        // the replacement delivers one nonzero packet before falling idle.
+        probe.interrupt();
+        probe.observe(at(73), ProbeInput::Audible);
+        let empty_poll = ProbeInput::from_capture(0, false, Duration::from_millis(50));
+        probe.observe(at(73) + Duration::from_millis(50), empty_poll);
+        assert!(!probe.observe(at(74), ProbeInput::Missing));
+        assert!(!probe.observe(at(84), ProbeInput::Missing));
+        assert!(!probe.observe(at(100), ProbeInput::Missing));
+        assert!(probe.observe(at(101), ProbeInput::Missing));
     }
 
     #[test]
@@ -1979,19 +2050,16 @@ pub(crate) mod tests {
         let mut probe = probe();
         probe.observe(start, ProbeInput::Audible);
         probe.observe(start + Duration::from_secs(30), ProbeInput::Audible);
-        assert!(!probe.observe(start + Duration::from_secs(30), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Muted));
+        assert!(!probe.observe(start + Duration::from_secs(30), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Missing));
         // The rebound stream replays ~50 ms of the stale loopback tail, then goes
         // quiet again. That burst used to clear `last_probe` and restart the
         // two-second window, which is exactly the 2.36 s storm cadence.
         assert!(!probe.observe(start + Duration::from_secs(41), ProbeInput::Audible));
-        assert!(!probe.observe(
-            start + Duration::from_millis(41_050),
-            ProbeInput::Muted
-        ));
-        assert!(!probe.observe(start + Duration::from_secs(50), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Muted));
+        assert!(!probe.observe(start + Duration::from_millis(41_050), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(50), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Missing));
     }
 
     #[test]
@@ -2000,14 +2068,14 @@ pub(crate) mod tests {
         let mut probe = probe();
         probe.observe(start, ProbeInput::Audible);
         probe.observe(start + Duration::from_secs(30), ProbeInput::Audible);
-        probe.observe(start + Duration::from_secs(30), ProbeInput::Muted);
-        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(399), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(400), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(1599), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(1600), ProbeInput::Muted));
+        probe.observe(start + Duration::from_secs(30), ProbeInput::Missing);
+        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(399), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(400), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(1599), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(1600), ProbeInput::Missing));
     }
 
     #[test]
@@ -2016,15 +2084,17 @@ pub(crate) mod tests {
         let mut probe = probe();
         probe.observe(start, ProbeInput::Audible);
         probe.observe(start + Duration::from_secs(30), ProbeInput::Audible);
-        probe.observe(start + Duration::from_secs(30), ProbeInput::Muted);
-        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Muted));
+        probe.observe(start + Duration::from_secs(30), ProbeInput::Missing);
+        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Missing));
         // Audio really returns for half a minute: the ladder restarts at a minute.
         assert!(!probe.observe(start + Duration::from_secs(200), ProbeInput::Audible));
+        let empty_poll = ProbeInput::from_capture(0, false, Duration::from_millis(50));
+        assert!(!probe.observe(start + Duration::from_millis(200_050), empty_poll));
         assert!(!probe.observe(start + Duration::from_secs(230), ProbeInput::Audible));
-        assert!(!probe.observe(start + Duration::from_secs(231), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(241), ProbeInput::Muted));
+        assert!(!probe.observe(start + Duration::from_secs(231), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(241), ProbeInput::Missing));
     }
 
     #[test]
@@ -2042,7 +2112,7 @@ pub(crate) mod tests {
         let mut clock = Duration::from_secs(30);
         let deadline = Duration::from_secs(30 + 27 * 60);
         while clock < deadline {
-            if probe.observe(start + clock, ProbeInput::Muted) {
+            if probe.observe(start + clock, ProbeInput::Missing) {
                 fired += 1;
                 // The rebind itself replays the stale tail, then silence returns.
                 clock += Duration::from_millis(50);
