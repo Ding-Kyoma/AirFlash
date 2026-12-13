@@ -1347,7 +1347,11 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                 var input = await RequestPairingInputAsync(events, member with { RequiresPassword = passwordPrompt }, requestPin, cancellation).ConfigureAwait(false);
                                 if (input.Paired) goto Paired;
                                 var pin = input.Pin;
-                                if (string.IsNullOrWhiteSpace(pin)) { Publish(epoch, PlaybackState.Idle, L.Get("Pairing cancelled.")); throw new PairCancelledException(); }
+                                if (passwordPrompt ? !ReceiverPassword.IsValid(pin) : string.IsNullOrWhiteSpace(pin))
+                                {
+                                    Publish(epoch, PlaybackState.Idle, L.Get("Pairing cancelled."));
+                                    throw new PairCancelledException();
+                                }
                                 cancellation.ThrowIfCancellationRequested();
                                 await connection.SendAsync(session, "pair_pin", new { pin }, cancellation).ConfigureAwait(false);
                             }

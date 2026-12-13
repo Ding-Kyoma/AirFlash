@@ -127,6 +127,63 @@ public sealed class PairingPromptLifecycleTests
     }
 
     [Fact]
+    public async Task The_engine_prompt_determines_whether_whitespace_is_a_password()
+    {
+        foreach (var passwordPrompt in new[] { true, false })
+        {
+            var factory = new Factory(promptRequiresPassword: passwordPrompt);
+            await using var controller = new SessionController(factory, new Audio(), sessionRecords: _ => { }, timing: Timing);
+            var prompt = new Prompt();
+            await controller.PairAsync(Pod(!passwordPrompt), Settings(), prompt.RequestAsync);
+            await prompt.Entered.Task.WaitAsync(Limit);
+            Assert.Equal(passwordPrompt, prompt.Receiver!.RequiresPassword);
+            var pairing = Assert.Single(factory.Connections);
+            const string whitespace = " \t\u00a0 ";
+            prompt.Result.SetResult(whitespace);
+            await pairing.Disposed.Task.WaitAsync(Limit);
+            var submissions = pairing.Commands.Where(command => command.Command == "pair_pin");
+            if (passwordPrompt)
+                Assert.Equal(whitespace, Assert.Single(submissions).Parameters.GetProperty("pin").GetString());
+            else
+            {
+                Assert.Empty(submissions);
+                Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Receiver_password_submissions_match_the_native_UTF8_contract()
+    {
+        foreach (var (value, accepted) in new (string?, bool)[]
+        {
+            (new string('x', 256), true), (new string('é', 128), true),
+            (new string('x', 257), false), (new string('é', 129), false),
+            (null, false), ("", false), ("before\0after", false), ("before\rafter", false),
+            ("before\nafter", false), (new string('\ud800', 1), false)
+        })
+        {
+            var factory = new Factory();
+            await using var controller = new SessionController(factory, new Audio(), sessionRecords: _ => { }, timing: Timing);
+            var prompt = new Prompt();
+            await controller.PairAsync(Pod(true), Settings(), prompt.RequestAsync);
+            await prompt.Entered.Task.WaitAsync(Limit);
+            var pairing = Assert.Single(factory.Connections);
+            prompt.Result.SetResult(value);
+            await pairing.Disposed.Task.WaitAsync(Limit);
+            var submissions = pairing.Commands.Where(command => command.Command == "pair_pin");
+            if (accepted)
+                Assert.Equal(value, Assert.Single(submissions).Parameters.GetProperty("pin").GetString());
+            else
+            {
+                Assert.Empty(submissions);
+                Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+                Assert.Single(factory.Connections);
+            }
+        }
+    }
+
+    [Fact]
     public async Task Paired_while_input_is_open_closes_prompt_without_late_submission()
     {
         var factory = new Factory(); var prompt = new Prompt();
@@ -268,12 +325,12 @@ public sealed class PairingPromptLifecycleTests
             finally { Settled.TrySetResult(); }
         }
     }
-    private sealed class Factory(bool synchronousEvents = false) : IEngineFactory
+    private sealed class Factory(bool synchronousEvents = false, bool? promptRequiresPassword = null) : IEngineFactory
     {
         public readonly ConcurrentQueue<Connection> Connections = new();
-        public IEngineConnection Open() { var connection = new Connection(synchronousEvents); Connections.Enqueue(connection); return connection; }
+        public IEngineConnection Open() { var connection = new Connection(synchronousEvents, promptRequiresPassword); Connections.Enqueue(connection); return connection; }
     }
-    private sealed class Connection(bool synchronousEvents) : IEngineConnection
+    private sealed class Connection(bool synchronousEvents, bool? promptRequiresPassword) : IEngineConnection
     {
         private readonly Channel<string> _events = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { AllowSynchronousContinuations = synchronousEvents });
         private string _session = "";
@@ -287,7 +344,7 @@ public sealed class PairingPromptLifecycleTests
             cancellation.ThrowIfCancellationRequested(); _session = session;
             Commands.Enqueue((command, JsonSerializer.SerializeToElement(parameters)));
             if (command == "hello") Emit("hello", new { capabilities = new[] { "receiver_profiles", "software_stereo", "continuity", "buffered_audio", "standby_release", "receiver_password", "member_volume", "receiver_ownership_guard" } });
-            if (command == "pair") Emit(JsonSerializer.SerializeToElement(parameters).GetProperty("password_required").GetBoolean() ? "password_required" : "pin_required");
+            if (command == "pair") Emit((promptRequiresPassword ?? JsonSerializer.SerializeToElement(parameters).GetProperty("password_required").GetBoolean()) ? "password_required" : "pin_required");
             if (command == "pair_pin") Emit("paired");
             if (command == "start") Emit("streaming");
             if (command == "stop") End();
