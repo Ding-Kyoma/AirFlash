@@ -532,10 +532,12 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private void RefreshReceivers()
     {
         var active = Session.Snapshot;
+        var cleanupId = Session.NeedsCleanup ? active.Receiver?.Id : null;
         IEnumerable<Receiver> catalog = AllReceivers;
-        if (active.IsActive && active.Receiver is { } current && catalog.All(r => r.Id != current.Id))
+        if ((active.IsActive || cleanupId is not null) && active.Receiver is { } current && catalog.All(r => r.Id != current.Id))
             catalog = catalog.Append(current with { Online = false });
-        var visible = catalog.Where(r => (r.Online || active.IsActive && r.Id == active.Receiver?.Id) && !_settings.ReadOptions(r.Id).Hidden).ToList();
+        var visible = catalog.Where(r => r.Id == cleanupId
+            || (r.Online || active.IsActive && r.Id == active.Receiver?.Id) && !_settings.ReadOptions(r.Id).Hidden).ToList();
         foreach (var row in Receivers.Where(row => visible.All(r => r.Id != row.Receiver.Id)).ToArray()) Receivers.Remove(row);
         for (var i = 0; i < visible.Count; i++)
         {
@@ -557,11 +559,13 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (Session.RequiresManualReconnect) _autoSuppressed = true;
         RefreshGlobalLatency();
         Notify(nameof(Snapshot)); Notify(nameof(LatencyDetail)); Notify(nameof(PanelStatusDetail));
-        if (title != StatusTitle) Notify(nameof(StatusTitle));
-        if (detail != StatusDetail) Notify(nameof(StatusDetail));
+        // These getters can already see cleanup ownership before the dispatcher receives the error.
+        var needsCleanup = Session.NeedsCleanup;
+        if (needsCleanup || title != StatusTitle) Notify(nameof(StatusTitle));
+        if (needsCleanup || detail != StatusDetail) Notify(nameof(StatusDetail));
         if (errors != ErrorDetails) Notify(nameof(ErrorDetails));
         if (hint != ActionHint) Notify(nameof(ActionHint));
-        if (previous.State != snapshot.State || previous.Receiver?.Id != snapshot.Receiver?.Id)
+        if (needsCleanup || previous.State != snapshot.State || previous.Receiver?.Id != snapshot.Receiver?.Id)
         {
             RefreshReceivers();
             StopCommand.Refresh();
@@ -840,7 +844,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             {
                 using (UiPerformance.Measure("apply.session"))
                 {
-                    if (Session.Snapshot.Receiver is { IsSoftwareGroup: true } active)
+                    if (!Session.NeedsCleanup && Session.Snapshot.Receiver is { IsSoftwareGroup: true } active)
                     {
                         var previousGroup = before.SoftwareGroups.FirstOrDefault(g => g.Id == active.Id);
                         var nextGroup = merged.SoftwareGroups.FirstOrDefault(g => g.Id == active.Id);
@@ -850,7 +854,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
                         {
                             var next = AllReceivers.FirstOrDefault(r => r.Id == active.Id);
                             if (next is { Online: true, Complete: true }) await Session.UpdateReceiverAsync(next, merged);
-                            else await Session.StopAsync();
+                            else await Session.StopForRestartAsync();
                         }
                     }
                     await Session.UpdateSettingsAsync(merged);
