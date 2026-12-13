@@ -1372,9 +1372,9 @@ public sealed class SessionTests
         var factory = new FakeFactory(first, new FakeConnection(), new FakeConnection());
         await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
         var receiver = stereo ? Pod() with { StereoId = "pair", Members = [Pod(), Pod("b") with { Address = "127.0.0.2" }] } : Pod();
-        await controller.PairAsync(receiver, Settings(), (_, _) => Task.FromResult<string?>("1234"));
         try
         {
+            await controller.PairAsync(receiver, Settings(), (_, _) => Task.FromResult<string?>("1234"));
             await first.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(5));
             controller.BeginShutdown();
         }
@@ -1417,11 +1417,12 @@ public sealed class SessionTests
         var limit = TimeSpan.FromSeconds(5);
         await using var controller = new SessionController(factory, new FakeAudio(),
             timing: Fast with { Read = limit }, sessionRecords: _ => { });
-        await controller.StartAsync(Pod(), Settings());
-        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
-        var replacement = controller.StartAsync(Pod("next"), Settings());
+        Task replacement;
         try
         {
+            await controller.StartAsync(Pod(), Settings());
+            await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            replacement = controller.StartAsync(Pod("next"), Settings());
             await first.Disposing.Task.WaitAsync(limit);
             controller.BeginShutdown();
         }
@@ -1439,9 +1440,15 @@ public sealed class SessionTests
     public async Task SwitchDuringFailureWaitsForDispose()
     {
         var first = new FakeConnection { BlockDispose = new(TaskCreationOptions.RunContinuationsAsynchronously) }; var second = new FakeConnection(); await using var controller = new SessionController(new FakeFactory(first, second), new FakeAudio(), timing: Fast);
-        await controller.StartAsync(Pod(), Settings()); await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
-        first.Emit("error", message: "peer disconnected"); await first.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(1));
-        var change = controller.StartAsync(Pod("b"), Settings()); Assert.False(second.Started.Task.IsCompleted); first.BlockDispose.SetResult(); await change; await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(1)); Assert.True(first.Disposed);
+        Task change;
+        try
+        {
+            await controller.StartAsync(Pod(), Settings()); await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            first.Emit("error", message: "peer disconnected"); await first.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            change = controller.StartAsync(Pod("b"), Settings()); Assert.False(second.Started.Task.IsCompleted);
+        }
+        finally { first.BlockDispose.TrySetResult(); }
+        await change; await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(1)); Assert.True(first.Disposed);
     }
     [Fact]
     public async Task ReconnectCleansOldProcessAndUsesFreshSession()
