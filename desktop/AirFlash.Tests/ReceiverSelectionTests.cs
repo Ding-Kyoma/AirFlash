@@ -10,6 +10,49 @@ public sealed class ReceiverSelectionTests
     private static Receiver Group(string id, params Receiver[] members)
         => new("stereo:" + id, id, members.FirstOrDefault()?.Address ?? "") { Members = members };
 
+    [Fact]
+    public void ReconnectRequiresTheSameManualRowAndEndpoint()
+    {
+        var manual = Member("manual") with { IsManual = true };
+        Receiver? Resolve(params Receiver[] catalog) =>
+            ReceiverSelection.ResolveReconnect(manual, catalog, new Dictionary<string, string>(), new());
+        Assert.Null(Resolve(Member()));
+        Assert.Null(Resolve(manual with { IsManual = false }));
+        Assert.Null(Resolve(manual with { Port = 7001 }));
+        Assert.Null(Resolve(manual with { Address = "192.0.2.21" }));
+        Assert.Same(manual, Resolve(Member(), manual));
+    }
+
+    [Fact]
+    public void ReconnectFollowsIdentityChangesButRequiresAVisibleAvailableTarget()
+    {
+        var settings = new AppSettings();
+        var migrations = new Dictionary<string, string> { ["old"] = "alias" };
+        settings.ReceiverAliases["alias"] = "current";
+        var moved = Member("current", "192.0.2.20", 7002);
+        Receiver? Resolve(Receiver row) => ReceiverSelection.ResolveReconnect(Member("old"), [row], migrations, settings);
+        Assert.Same(moved, Resolve(moved));
+        Assert.Null(Resolve(moved with { Online = false }));
+        Assert.Null(Resolve(moved with { IsManual = true }));
+        settings.Options(moved.Id).Hidden = true;
+        Assert.Null(Resolve(moved));
+    }
+
+    [Fact]
+    public void ReconnectRequiresACompleteUnambiguousGroup()
+    {
+        var left = Member(); var right = Member("right", "192.0.2.11");
+        var pair = Group("first", left, right); var other = Group("second", left, right);
+        Receiver? Resolve(Receiver previous, params Receiver[] catalog) =>
+            ReceiverSelection.ResolveReconnect(previous, catalog, new Dictionary<string, string>(), new());
+        Assert.Null(Resolve(pair, Group("first", left), other));
+        Assert.Null(Resolve(pair, left, right));
+        Assert.Null(Resolve(left, pair, other));
+        Assert.Null(Resolve(Member("192.0.2.10:7000"), pair));
+        Assert.Same(pair, Resolve(left, pair));
+        Assert.Same(pair, Resolve(pair, other, pair));
+    }
+
     [Theory]
     [InlineData(7000, true)]
     [InlineData(7001, true)]
