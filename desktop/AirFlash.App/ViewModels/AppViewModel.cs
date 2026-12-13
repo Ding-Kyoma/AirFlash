@@ -25,6 +25,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private readonly HashSet<string> _autoAttempted = [];
     private long _eligibilityRevision;
     private int _pendingEligibility;
+    private TaskCompletionSource? _eligibilitySettled;
     private readonly DispatcherTimer _volumeTimer;
     private readonly DispatcherTimer _autoTimer;
     private readonly DispatcherTimer _startupDiscoveryTimer;
@@ -168,7 +169,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         : Notice;
     /// <summary>The receiver now belongs to another controller. Reconnecting is a
     /// deliberate user action, never the automatic transport retry.</summary>
-    public bool CanReconnect => !_closing && !IsStopping && !Session.NeedsCleanup && MuteReady && Session.RequiresManualReconnect && _snapshot.Receiver is not null;
+    public bool CanReconnect => _snapshot.Receiver is { } receiver && ReconnectTarget(receiver) is not null;
     public string EngineVersion { get; set; } = L.Get("Unknown");
     public bool EngineReady => _engine is null || _engine.State == EngineAvailability.Ready;
     public bool EngineFailed => _engine?.State == EngineAvailability.Failed;
@@ -337,6 +338,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (EngineReady) EngineVersion = _engine!.Version;
         Notify(nameof(EngineReady)); Notify(nameof(EngineFailed)); Notify(nameof(EngineMessage));
         RetryEngineCommand.Refresh();
+        Notify(nameof(CanReconnect)); ReconnectCommand.Refresh();
         foreach (var row in Receivers) row.Refresh();
         CatalogChanged?.Invoke();
         if (EngineReady) ScheduleAutoConnect();
@@ -427,7 +429,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     }
     private void EndEligibilityChange()
     {
-        if (Interlocked.Decrement(ref _pendingEligibility) == 0) ScheduleAutoConnect();
+        if (Interlocked.Decrement(ref _pendingEligibility) != 0) return;
+        _eligibilitySettled?.TrySetResult();
+        _eligibilitySettled = null;
+        ScheduleAutoConnect();
     }
     private async Task ReconcileDiscoveryAsync(IReadOnlyList<Receiver> list)
     {
@@ -545,6 +550,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             row.Refresh();
         }
         Notify(nameof(AllReceivers));
+        Notify(nameof(CanReconnect)); ReconnectCommand.Refresh();
     }
     private void SessionChanged(SessionSnapshot snapshot) => _dispatcher.BeginInvoke(() => ApplySessionSnapshot(snapshot));
     private void ApplySessionSnapshot(SessionSnapshot snapshot)
@@ -565,8 +571,6 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         {
             RefreshReceivers();
             StopCommand.Refresh();
-            Notify(nameof(CanReconnect));
-            ReconnectCommand.Refresh();
             UpdateDiscoveryDemand();
         }
         foreach (var row in Receivers) row.Refresh();
@@ -602,6 +606,48 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             if (row is null) MonitorMembers.Add(new(member)); else row.Update(member);
         }
     }
+    private Receiver? ReconnectTarget(Receiver selected)
+    {
+        if (_closing || _resetting || IsStopping || !EngineReady || !MuteReady || Session.NeedsCleanup
+            || !Session.RequiresManualReconnect || _snapshot.State is not (PlaybackState.Error or PlaybackState.Preempted)
+            || _snapshot.Receiver?.Id != selected.Id) return null;
+        return ReceiverSelection.ResolveReconnect(selected, AllReceivers, ReceiverMigrations, _settings);
+    }
+
+    private async Task ReconnectAsync(Receiver selected)
+    {
+        if (ReconnectTarget(selected) is null) return;
+        var expected = _snapshot;
+        var revision = Volatile.Read(ref _eligibilityRevision);
+        var explicitIntent = Session.CaptureAutomaticRequest().ExplicitIntent;
+        var intent = ++_playIntent;
+        // An update already underway when the user clicked can finish first.
+        // A later update invalidates this click, even if it is still queued.
+        if (Volatile.Read(ref _pendingEligibility) != 0)
+            await (_eligibilitySettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        if (intent != _playIntent || !StillEligible() || _closing || _resetting) return;
+        await FlushVolumeAsync();
+        await _settingsGate.WaitAsync();
+        try
+        {
+            if (intent != _playIntent || !StillEligible() || ReconnectTarget(selected) is null) return;
+            var endpoint = _settings.CaptureMode == "loopback" ? await _audio.GetDefaultEndpointIdAsync() : _defaultEndpoint;
+            if (intent != _playIntent || !StillEligible() || ReconnectTarget(selected) is not { } receiver) return;
+            if (!await Session.TryReconnectAsync(expected, explicitIntent, receiver, _settings.Clone(), StillEligible)) return;
+            if (_closing || intent != _playIntent || Session.CaptureAutomaticRequest().ExplicitIntent != explicitIntent) return;
+            _defaultEndpoint = endpoint;
+            _autoSuppressed = false;
+            Notice = "";
+            _autoAttempted.Add(receiver.Id);
+            _settings.LastReceiverId = receiver.Id;
+            VolumeChanged();
+        }
+        finally { _settingsGate.Release(); }
+        await FlushVolumeAsync();
+
+        bool StillEligible() => Volatile.Read(ref _pendingEligibility) == 0 && Volatile.Read(ref _eligibilityRevision) == revision;
+    }
+
     public Task ToggleAsync(Receiver receiver) => ToggleAsync(receiver, SessionStartIntent.Manual);
     private async Task ToggleAsync(Receiver receiver, SessionStartIntent startIntent)
     {
@@ -615,6 +661,12 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (_snapshot.IsActive && _snapshot.Receiver?.Id == receiver.Id) { await StopAsync(); return; }
         if (!MuteReady) return;
         if (_closing || _resetting || !EngineReady || Session.NeedsCleanup) return;
+        // Both the Reconnect button and Play on the same row resume an ownership failure.
+        if (Session.RequiresManualReconnect && _snapshot.Receiver?.Id == receiver.Id)
+        {
+            await ReconnectAsync(receiver);
+            return;
+        }
         receiver = ReceiverSelection.ResolvePlayback(receiver, AllReceivers)
             ?? throw new InvalidOperationException(L.Get("The receiver selection is ambiguous."));
         var intent = ++_playIntent;

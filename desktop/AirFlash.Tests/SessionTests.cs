@@ -1409,6 +1409,51 @@ public sealed class SessionTests
         Assert.False(controller.RequiresManualReconnect); Assert.Equal(2, factory.OpenCount);
         Assert.Equal("manual", second.Commands.Single(c => c.Command == "start").Parameters.Text("intent"));
     }
+    [Theory]
+    [InlineData("preempted", false)]
+    [InlineData("ownership_unconfirmed", true)]
+    public async Task ReconnectRechecksAdmissionAfterCleanup(string code, bool stop)
+    {
+        var first = new FakeConnection(); var second = new FakeConnection();
+        var factory = new FakeFactory(first, second); var audio = new FakeAudio();
+        await using var controller = new SessionController(factory, audio, timing: Fast, sessionRecords: _ => { });
+        var receiver = Pod(); var settings = Settings();
+        await controller.StartAsync(receiver, settings);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        first.EmitData(new { @event = "error", code, channel = "preemption", retryable = false, message = "ownership test" });
+        await Until(() => controller.RequiresManualReconnect && !controller.Snapshot.IsActive);
+        var failed = controller.Snapshot;
+        var intent = controller.CaptureAutomaticRequest().ExplicitIntent;
+        var entered = audio.RestoreEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = audio.RestoreGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var eligible = true;
+        Task<bool> reconnect;
+        Task stopping = Task.CompletedTask;
+        try
+        {
+            reconnect = controller.TryReconnectAsync(failed, intent, receiver, settings, () => Volatile.Read(ref eligible));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            if (stop) stopping = controller.StopAsync();
+            else Volatile.Write(ref eligible, false);
+        }
+        finally { release.TrySetResult(); }
+        Assert.False(await reconnect.WaitAsync(TimeSpan.FromSeconds(3)));
+        await stopping.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(1, factory.OpenCount);
+        Assert.True(controller.RequiresManualReconnect);
+        Assert.False(await controller.TryReconnectAsync(failed, intent, receiver, settings, () => true));
+        if (stop)
+        {
+            Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+            return;
+        }
+        Assert.Equal(failed.State, controller.Snapshot.State);
+        Assert.Equal(failed.Message, controller.Snapshot.Message);
+        Assert.Equal(failed.Receiver, controller.Snapshot.Receiver);
+        Assert.True(await controller.TryReconnectAsync(controller.Snapshot, intent, receiver, settings, () => true));
+        await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal("manual", Assert.Single(second.Commands, c => c.Command == "start").Parameters.Text("intent"));
+    }
     [Fact]
     public async Task ClockFaultLoopDoesNotReplenishRetriesFromStreamingUptime()
     {
