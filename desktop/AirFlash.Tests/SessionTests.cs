@@ -1519,6 +1519,132 @@ public sealed class SessionTests
         var process = new FakeConnection(); var audio = new FakeAudio(); await using var controller = new SessionController(new FakeFactory(process), audio, timing: Fast);
         await controller.StartAsync(Pod(), Settings()); await Until(() => audio.Muted); process.Emit("error", message: "peer closed"); await Until(() => process.Disposed && controller.Snapshot.State == PlaybackState.Error); Assert.False(audio.Muted);
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkerDisposalFailureBlocksReplacementAndStopJoinsMuteRestoreBeforeRetry(bool originallyMuted)
+    {
+        var process = new FakeConnection(); var factory = new FakeFactory(process);
+        var audio = new FakeAudio { Muted = originallyMuted };
+        await using var controller = new SessionController(factory, audio, sessionRecords: _ => { });
+        var settings = Settings(); settings.MuteWhileStreaming = true;
+        var limit = TimeSpan.FromSeconds(5);
+        var streaming = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanupAtError = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += snapshot =>
+        {
+            if (snapshot.State == PlaybackState.Streaming) streaming.TrySetResult();
+            if (snapshot.State == PlaybackState.Error) cleanupAtError.TrySetResult(controller.NeedsCleanup);
+        };
+        await controller.StartAsync(Pod(), settings);
+        await streaming.Task.WaitAsync(limit);
+        var entered = audio.RestoreEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = audio.RestoreGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0; var restoredBeforeRetry = false;
+        process.BeforeDispose = () =>
+        {
+            var attempt = Interlocked.Increment(ref attempts);
+            if (attempt == 2) restoredBeforeRetry = audio.SavedMute is null && audio.Muted == originallyMuted;
+            if (attempt <= 2) throw new EngineShutdownException(process, new IOException("Synthetic disposal failure"));
+        };
+        Task? stop = null;
+        try
+        {
+            process.EmitData(new { @event = "error", code = "peer_closed", message = "Synthetic terminal fault", retryable = false });
+            Assert.True(await cleanupAtError.Task.WaitAsync(limit));
+            await entered.Task.WaitAsync(limit);
+            Assert.Equal("engine_cleanup_failed", controller.Snapshot.Diagnostics?.LastFault?.Code);
+            Assert.Equal(originallyMuted, audio.SavedMute);
+            Assert.True(audio.Muted);
+            Assert.False(await controller.TryStartAutomaticAsync(controller.CaptureAutomaticRequest(), Pod("b"), settings).WaitAsync(limit));
+            await Assert.ThrowsAsync<EngineShutdownException>(() => controller.StopForRestartAsync().WaitAsync(limit));
+            await Assert.ThrowsAsync<EngineShutdownException>(() => controller.StartAsync(Pod("b"), settings).WaitAsync(limit));
+            await Assert.ThrowsAsync<EngineShutdownException>(() => controller.PairAsync(Pod("b"), settings, (_, _) => Task.FromResult<string?>(null)).WaitAsync(limit));
+            Assert.Equal("a", controller.Snapshot.Receiver?.Id);
+
+            stop = controller.StopAsync();
+            Assert.False(stop.IsCompleted);
+            Assert.Equal(1, attempts);
+            release.TrySetResult();
+            await Assert.ThrowsAsync<EngineShutdownException>(() => stop.WaitAsync(limit));
+            stop = null;
+            Assert.Equal(2, attempts);
+            Assert.True(restoredBeforeRetry);
+            Assert.True(controller.NeedsCleanup);
+            Assert.False(process.Disposed);
+
+            await controller.StopAsync().WaitAsync(limit);
+            Assert.Equal(3, attempts);
+            Assert.True(process.Disposed);
+            Assert.False(controller.NeedsCleanup);
+            Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+            Assert.Equal(originallyMuted, audio.Muted);
+            Assert.Equal(1, factory.OpenCount);
+        }
+        finally
+        {
+            release.TrySetResult();
+            process.BeforeDispose = null;
+            try { await (stop ?? controller.StopAsync()).WaitAsync(limit); }
+            catch (EngineShutdownException) { await controller.StopAsync().WaitAsync(limit); }
+        }
+    }
+    [Fact]
+    public async Task ReplacementPublishesCleanupFailureWhenCancelledPairDisposalFails()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pair = new FakeConnection { BlockDispose = release };
+        var factory = new FakeFactory(pair);
+        await using var controller = new SessionController(factory, new FakeAudio(), sessionRecords: _ => { });
+        var limit = TimeSpan.FromSeconds(5);
+        var attempts = 0;
+        pair.BeforeDispose = () =>
+        {
+            if (++attempts == 1) throw new EngineShutdownException(pair, new IOException("Synthetic disposal failure"));
+        };
+        Task replacement;
+        try
+        {
+            await controller.PairAsync(Pod(), Settings(), (_, _) => Task.FromResult<string?>(null));
+            await pair.Disposing.Task.WaitAsync(limit);
+            Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+            replacement = controller.StartAsync(Pod("b"), Settings());
+            Assert.False(replacement.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+        await Assert.ThrowsAsync<EngineShutdownException>(() => replacement.WaitAsync(limit));
+        Assert.True(controller.NeedsCleanup);
+        Assert.Equal(PlaybackState.Error, controller.Snapshot.State);
+        Assert.Equal("engine_cleanup_failed", controller.Snapshot.Diagnostics?.LastFault?.Code);
+        Assert.Equal("a", controller.Snapshot.Receiver?.Id);
+        Assert.Equal(1, factory.OpenCount);
+        await controller.StopAsync().WaitAsync(limit);
+        Assert.Equal(2, attempts);
+        Assert.False(controller.NeedsCleanup);
+    }
+    [Fact]
+    public async Task StopSurfacesANewDisposalFailureBeforeRetryingOnTheNextStop()
+    {
+        var process = new FakeConnection(); var factory = new FakeFactory(process);
+        await using var controller = new SessionController(factory, new FakeAudio(), sessionRecords: _ => { });
+        var limit = TimeSpan.FromSeconds(5);
+        await controller.StartAsync(Pod(), Settings());
+        await process.Started.Task.WaitAsync(limit);
+        var attempts = 0;
+        process.BeforeDispose = () =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+                throw new EngineShutdownException(process, new IOException("Synthetic disposal failure"));
+        };
+        await Assert.ThrowsAsync<EngineShutdownException>(() => controller.StopAsync().WaitAsync(limit));
+        Assert.True(controller.NeedsCleanup);
+        Assert.Equal(1, attempts);
+        await controller.StopAsync().WaitAsync(limit);
+        Assert.Equal(2, attempts);
+        Assert.True(process.Disposed);
+        Assert.False(controller.NeedsCleanup);
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+    }
     [Fact]
     public async Task TurningOffMuteWhileStreamingRestoresImmediately()
     {
@@ -2260,17 +2386,30 @@ public sealed class SessionTests
             if (Commands.Any(c => c.Command == "set_lead")) LeadReadStarted.TrySetResult();
             try { return await _events.Reader.ReadAsync(cancellation); } catch (ChannelClosedException) { return null; }
         }
-        public async ValueTask DisposeAsync() { Disposing.TrySetResult(); if (BlockDispose is not null) await BlockDispose.Task; Disposed = true; _events.Writer.TryComplete(); DisposedSignal.TrySetResult(); }
+        public Action? BeforeDispose;
+        public async ValueTask DisposeAsync()
+        {
+            Disposing.TrySetResult();
+            if (BlockDispose is not null) await BlockDispose.Task;
+            BeforeDispose?.Invoke();
+            Disposed = true; _events.Writer.TryComplete(); DisposedSignal.TrySetResult();
+        }
     }
     private sealed class FakeAudio : IAudioService
     {
         public bool Muted;
+        public bool? SavedMute;
         public int MuteCalls;
         public TaskCompletionSource? RestoreEntered, RestoreGate;
         public event Action? EndpointsChanged { add { } remove { } }
         public Task<string?> GetDefaultEndpointIdAsync() => Task.FromResult<string?>("default");
         public Task<IReadOnlyList<AudioEndpoint>> GetEndpointsAsync() => Task.FromResult<IReadOnlyList<AudioEndpoint>>([]);
-        public Task MuteAsync(string? endpointId) { ++MuteCalls; Muted = true; return Task.CompletedTask; }
-        public async Task RestoreAsync() { Muted = false; RestoreEntered?.TrySetResult(); if (RestoreGate is not null) await RestoreGate.Task; }
+        public Task MuteAsync(string? endpointId) { ++MuteCalls; SavedMute ??= Muted; Muted = true; return Task.CompletedTask; }
+        public async Task RestoreAsync()
+        {
+            RestoreEntered?.TrySetResult();
+            if (RestoreGate is not null) await RestoreGate.Task;
+            if (SavedMute is { } original) { Muted = original; SavedMute = null; }
+        }
     }
 }
