@@ -15,10 +15,11 @@ internal static class UiAutomaticAdmission
         await VerifyStopAndApplyAsync(stopDuringSave: false, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: true, checks);
         await VerifyQuitAsync(switching: false, checks);
+        await VerifyQuitAsync(switching: false, checks, queued: true);
         await VerifyQuitAsync(switching: true, checks);
     }
 
-    private static async Task VerifyQuitAsync(bool switching, List<string> checks)
+    private static async Task VerifyQuitAsync(bool switching, List<string> checks, bool queued = false)
     {
         var dispatcher = Application.Current.Dispatcher;
         var limit = TimeSpan.FromSeconds(6);
@@ -62,17 +63,28 @@ internal static class UiAutomaticAdmission
         editor.Draft.AutoConnectOnDiscover = true;
         var entered = store.SaveEntered = Signal();
         var release = store.SaveGate = Signal();
-        var apply = editor.ApplyAsync();
+        var volumeSave = Task.CompletedTask;
+        Task<bool> apply;
         try
         {
-            await entered.Task.WaitAsync(limit);
+            if (queued)
+            {
+                app.MasterVolume = 37;
+                volumeSave = app.FlushVolumeAsync();
+                await entered.Task.WaitAsync(limit);
+            }
+            apply = editor.ApplyAsync();
+            if (!queued) await entered.Task.WaitAsync(limit);
             app.BeginShutdown();
             if (editor.ApplicationCompleted.IsCompleted || !app.IsClosing)
                 throw new InvalidOperationException("Quit must close admission before waiting for Apply.");
         }
         finally { release.TrySetResult(); }
+        await volumeSave.WaitAsync(limit);
         if (!await apply.WaitAsync(limit) || store.Saved.LatencyMode != "custom" || app.Settings.CustomBufferMs != 150)
-            throw new InvalidOperationException("Quit lost a settings save already in progress.");
+            throw new InvalidOperationException(queued ? "Quit lost Apply queued behind a volume save." : "Quit lost a settings save already in progress.");
+        if (queued && (store.Saved.MasterVolume != 37 || store.Saved.CustomBufferMs != 150))
+            throw new InvalidOperationException("Quit must preserve both the volume and the queued settings edit.");
         var row = app.Receivers.Single(r => r.Receiver.Id == current.Id);
         if (app.Session.CaptureAutomaticRequest().Generation != owner || app.Snapshot.State != PlaybackState.Streaming
             || row.PlaybackCommand != app.StopCommand || !row.PlaybackCommand.CanExecute(null))
@@ -82,7 +94,8 @@ internal static class UiAutomaticAdmission
         await app.ToggleAsync(current);
         if (app.Snapshot.State != PlaybackState.Idle || row.PlaybackCommand.CanExecute(null) || engine.CreatedCount != 1)
             throw new InvalidOperationException("Playback was readmitted during Quit.");
-        checks.Add("Quit preserves the pending save and Stop without admitting replacement playback");
+        checks.Add(queued ? "Quit preserves Apply queued behind a volume save without restarting playback"
+            : "Quit preserves the pending save and Stop without admitting replacement playback");
     }
 
     private static async Task VerifyStopAndApplyAsync(bool stopDuringSave, List<string> checks)

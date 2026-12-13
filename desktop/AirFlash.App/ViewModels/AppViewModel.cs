@@ -784,7 +784,9 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         using (UiPerformance.Measure("apply.queue")) await _settingsGate.WaitAsync();
         try
         {
-            if (_closing || _resetting) throw new InvalidOperationException(L.Get("The application is closing."));
+            // Quit waits for an Apply accepted above, including one queued behind a volume save.
+            // A reset or final disposal still invalidates the draft.
+            if (_disposing || _resetting || _resetCompleted) throw new InvalidOperationException(L.Get("The application is closing."));
             _volumeTimer.Stop();
             ReceiverCatalog.ApplyMigrations(baseline, ReceiverMigrations, Session.Snapshot.Receiver?.Id);
             ReceiverCatalog.ApplyMigrations(draft, ReceiverMigrations, Session.Snapshot.Receiver?.Id);
