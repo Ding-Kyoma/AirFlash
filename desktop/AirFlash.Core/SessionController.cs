@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
 namespace AirFlash.Core;
@@ -923,7 +922,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 if (LatencyPolicy.ForceConflict(settings, receiver) is { } conflict)
                     throw new EngineFailure(new("forced_latency_conflict", "", "setup", conflict, false));
                 var forceLatency = LatencyPolicy.Forced(settings, receiver);
-                var peers = new List<object>();
+                // Use one endpoint snapshot for capability negotiation and start, even if DNS changes during hello.
+                var resolvedPeers = new List<Receiver>();
                 string? volumeHost = null;
                 var hosts = new Dictionary<string, string>();
                 foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
@@ -931,7 +931,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     var host = await ResolveAsync(member.Address, cancellation).ConfigureAwait(false);
                     volumeHost ??= host;
                     hosts[member.Id] = host;
-                    peers.Add(new { receiver_id = member.Id, host, port = member.Port, codecs = member.Codecs.Select(x => (int)x).ToArray(), profile = PeerProfile(receiver, member, settings) });
+                    resolvedPeers.Add(member with { Address = host });
                 }
                 await using var connection = factory.Open();
                 ++diagnosticAttempt;
@@ -967,20 +967,20 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     if (settings.CaptureMode == "application") EngineHandshake.RequireCapabilities(hello, "application_capture");
                     if (receiver.IsSoftwareGroup) EngineHandshake.RequireCapabilities(hello, "member_volume");
                     if (receiver.IsSoftwareGroup && receiver.GroupMode == "multi_room") EngineHandshake.RequireCapabilities(hello, "multi_room");
-                    var capabilities = await ReceiverCapabilityCatalog.QueryConnectionAsync(connection, session, hello, receiver, cancellation).ConfigureAwait(false);
-                    var selected = capabilities.Select(id => ProfileOptions(receiver, receiver.Peers.Single(p => p.Id == id), settings), settings.SampleRate(receiver));
+                    var capabilities = await ReceiverCapabilityCatalog.QueryPeersAsync(connection, session, hello, resolvedPeers, cancellation).ConfigureAwait(false);
+                    var selected = capabilities.Select(id => ProfileOptions(receiver, resolvedPeers.Single(p => p.Id == id), settings), settings.SampleRate(receiver));
                     if (capabilities.Members.Count > 0 && selected.Count == 0) throw new InvalidOperationException(L.Get("The receiver does not support this stream profile. Choose Automatic or a supported option in Receivers."));
                     var sampleRate = selected.FirstOrDefault()?.Profile.SampleRate ?? (int.TryParse(settings.SampleRate(receiver), out var explicitRate) ? explicitRate : 44100);
-                    peers.Clear();
-                    _adaptiveInitial = receiver.Peers.Max(member => InitialLatency(receiver, member, settings, selected.FirstOrDefault(s => s.ReceiverId == member.Id)?.Profile));
+                    var peers = new List<object>();
+                    _adaptiveInitial = resolvedPeers.Max(member => InitialLatency(receiver, member, settings, selected.FirstOrDefault(s => s.ReceiverId == member.Id)?.Profile));
                     var adaptiveMode = UsesAdaptive(settings, receiver);
                     _adaptiveBase = adaptiveMode ? Math.Max(_adaptiveInitial, _adaptive.RecoveryTarget ?? 0) : _adaptiveInitial;
                     lock (_sync) _adaptive.BeginAttempt(_adaptiveBase);
-                    foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
+                    foreach (var member in resolvedPeers)
                     {
                         var peer = new Dictionary<string, object?>
                         {
-                            ["receiver_id"] = member.Id, ["host"] = hosts[member.Id], ["port"] = member.Port,
+                            ["receiver_id"] = member.Id, ["host"] = member.Address, ["port"] = member.Port,
                             ["codecs"] = member.Codecs.Select(x => (int)x).ToArray(),
                             ["profile"] = PeerProfile(receiver, member, settings, selected.FirstOrDefault(s => s.ReceiverId == member.Id)?.Profile, adaptiveMode ? _adaptiveBase : null)
                         };
@@ -1500,11 +1500,12 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     private static async Task<string> ResolveAsync(string host, CancellationToken cancellation)
     {
-        if (IPAddress.TryParse(host, out var literal) && literal.AddressFamily == AddressFamily.InterNetwork) return host;
-        IPAddress[] addresses;
-        try { addresses = await Dns.GetHostAddressesAsync(host, cancellation).ConfigureAwait(false); }
+        try
+        {
+            return await ReceiverCapabilityCatalog.ResolveIPv4Async(host, cancellation).ConfigureAwait(false)
+                ?? throw new NetworkFailure(L.Format("Cannot resolve IPv4 address: {0}", host));
+        }
         catch (SocketException error) { throw new NetworkFailure(L.Format("Cannot resolve IPv4 address: {0} ({1})", host, error.Message)); }
-        return addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)?.ToString() ?? throw new NetworkFailure(L.Format("Cannot resolve IPv4 address: {0}", host));
     }
     private bool MuteRecoveryAvailable(AppSettings settings) => !settings.ShouldMuteEndpoint
         || audio is not IMuteRecoveryService recovery || recovery.Recovery.CanMute;

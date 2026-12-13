@@ -1355,6 +1355,44 @@ public sealed class SessionTests
         Assert.Equal("a", commands.Single(c => c.Command == "start").Parameters.GetProperty("peers")[0].Text("receiver_id"));
     }
     [Fact]
+    public async Task CapabilityProbeAndStartUseTheSameCapturedMembers()
+    {
+        var members = new[] { Pod("first") with { Address = "192.0.2.010", IsLeader = true },
+                              Pod("second") with { Address = "192.0.2.11", Port = 7001 } };
+        var group = new Receiver("stereo:test", "Stereo", members[0].Address) { Members = members };
+        var profiles = new[] { new { codec = "auto", transport = "auto", timing = "auto", sample_rate = 44100,
+            selected_codec = "alac", selected_transport = "realtime", selected_timing = "ptp" } };
+        var connection = new FakeConnection
+        {
+            ReceiverCapabilityResponse = new { @event = "receiver_capabilities", members = members.Select(member =>
+                new { receiver_id = member.Id, host = System.Net.IPAddress.Parse(member.Address).ToString(), port = member.Port, known = true, profiles }).ToArray() },
+            BeforeSend = (command, _) =>
+            {
+                if (command.Command == "hello") members[1] = members[1] with { Address = "192.0.2.99", Port = 7002 };
+                return Task.CompletedTask;
+            }
+        };
+        await using var controller = new SessionController(new FakeFactory(connection), new FakeAudio(),
+            timing: Fast, sessionRecords: _ => { });
+        await controller.StartAsync(group, Settings());
+        await connection.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        foreach (var command in new[] { "get_receiver_capabilities", "start" })
+        {
+            var peers = connection.Commands.Single(c => c.Command == command).Parameters.GetProperty("peers");
+            Assert.Equal(new[] { ("first", "192.0.2.8", 7000), ("second", "192.0.2.11", 7001) },
+                peers.EnumerateArray().Select(peer => (peer.Text("receiver_id"), peer.Text("host"), peer.GetProperty("port").GetInt32())));
+        }
+    }
+    [Fact]
+    public async Task CapabilityCatalogRejectsUnspecifiedAddressBeforeProbing()
+    {
+        var connection = new FakeConnection { ReceiverCapabilityResponse = new { @event = "receiver_capabilities", members = Array.Empty<object>() } };
+        var catalog = new ReceiverCapabilityCatalog(new FakeFactory(connection));
+        await Assert.ThrowsAsync<IOException>(() => catalog.QueryAsync(Pod("test") with { Address = "0.0.0.0" }));
+        Assert.DoesNotContain(connection.Commands, command => command.Command == "get_receiver_capabilities");
+    }
+    [Fact]
     public async Task SwitchingWaitsForPreviousCleanupAndRejectsStaleEvents()
     {
         var first = new FakeConnection(); var second = new FakeConnection(false); var factory = new FakeFactory(first, second); await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast);
