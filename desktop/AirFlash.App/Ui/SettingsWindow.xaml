@@ -84,6 +84,13 @@
         </Border>
         <Border Style="{StaticResource Card}">
           <StackPanel>
+            <TextBlock Text="{loc:Text 'Windows volume'}" Style="{StaticResource SectionTitle}"/>
+            <CheckBox Content="{loc:Text 'Control HomePod volume with the Windows volume'}" IsChecked="{Binding Draft.FollowSystemVolume}"/>
+            <TextBlock Text="{loc:Text 'Volume keys, volume knobs and the Windows volume slider set the HomePod volume while streaming. The volume of the default playback device is followed.'}" Style="{StaticResource Hint}"/>
+          </StackPanel>
+        </Border>
+        <Border Style="{StaticResource Card}">
+          <StackPanel>
             <TextBlock Text="{loc:Text 'Bit-exact passthrough'}" Style="{StaticResource SectionTitle}"/>
             <CheckBox Content="{loc:Text 'Copy the capture untouched when its sample rate already matches the stream'}" IsChecked="{Binding Draft.BitExactPassthrough}"/>
             <TextBlock Text="{loc:Text 'No resampling and no dither: 16-bit samples reach HomePod unchanged. Clock drift is absorbed by one-frame corrections at smooth points in the signal. The first 5 ms after playback starts or resumes from silence is faded in, and an equalizer or master gain below 100% makes the path a processed one.'}" Style="{StaticResource Hint}"/>

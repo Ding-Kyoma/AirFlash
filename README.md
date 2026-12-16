@@ -48,6 +48,7 @@ or a similar tool, and route the audio you want to stream to that endpoint.
 - Lets you filter device discovery by selecting a network adapter in Settings.
 - Includes selectable latency modes, tray operation, mute restoration,
   automatic reconnection, and connection diagnostics.
+- Can follow the Windows volume, so volume keys and knobs set the HomePod volume.
 - Provides a ten-band equalizer with presets and live preview in Settings.
 - Captures a selected application or playback/recording endpoints, including virtual audio devices.
 - Releases AirPlay sessions after configurable silence and reconnects when audio returns.

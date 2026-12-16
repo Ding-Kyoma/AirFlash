@@ -471,5 +471,8 @@
   "Audio chain": "오디오 체인",
   "bit-exact": "비트 정확",
   "resampled": "리샘플링됨",
-  "{0} one-frame corrections": "1프레임 보정 {0}회"
+  "{0} one-frame corrections": "1프레임 보정 {0}회",
+  "Windows volume": "Windows 볼륨",
+  "Control HomePod volume with the Windows volume": "Windows 볼륨으로 HomePod 볼륨 조절",
+  "Volume keys, volume knobs and the Windows volume slider set the HomePod volume while streaming. The volume of the default playback device is followed.": "스트리밍 중에는 볼륨 키, 볼륨 노브, Windows 볼륨 슬라이더로 HomePod 볼륨을 설정합니다. 기본 재생 장치의 볼륨을 따릅니다."
 }

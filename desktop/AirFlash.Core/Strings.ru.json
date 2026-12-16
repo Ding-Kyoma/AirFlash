@@ -471,5 +471,8 @@
   "Audio chain": "Аудиотракт",
   "bit-exact": "побитово",
   "resampled": "с ресемплингом",
-  "{0} one-frame corrections": "Коррекций на один кадр: {0}"
+  "{0} one-frame corrections": "Коррекций на один кадр: {0}",
+  "Windows volume": "Громкость Windows",
+  "Control HomePod volume with the Windows volume": "Управлять громкостью HomePod громкостью Windows",
+  "Volume keys, volume knobs and the Windows volume slider set the HomePod volume while streaming. The volume of the default playback device is followed.": "Во время трансляции клавиши громкости, регуляторы громкости и ползунок громкости Windows задают громкость HomePod. Используется громкость устройства воспроизведения по умолчанию."
 }

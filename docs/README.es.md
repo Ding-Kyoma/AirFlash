@@ -47,6 +47,7 @@ o una herramienta similar, y enruta el audio que deseas transmitir hacia ese dis
 - Permite filtrar la detección de dispositivos seleccionando un adaptador de red en Configuración.
 - Incluye modos de latencia seleccionables, funcionamiento en la bandeja del sistema, restauración del silencio,
   reconexión automática y diagnóstico de conexiones.
+- Puede seguir el volumen de Windows, para que las teclas y ruedas de volumen ajusten el volumen del HomePod.
 - Proporciona un ecualizador de diez bandas con ajustes predefinidos y previsualización en vivo en Configuración.
 - Captura una aplicación seleccionada o dispositivos de reproducción/grabación, incluidos dispositivos de audio virtuales.
 - Libera las sesiones de AirPlay tras un período de silencio configurable y se reconecta cuando el audio regresa.

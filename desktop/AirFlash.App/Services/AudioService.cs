@@ -4,7 +4,7 @@ using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 namespace AirFlash.App.Services;
 
-public sealed class AudioService : IAudioService, IMuteRecoveryService, IAsyncDisposable, IMMNotificationClient
+public sealed class AudioService : IAudioService, IMuteRecoveryService, ISystemVolumeSource, IAsyncDisposable, IMMNotificationClient
 {
     private readonly BlockingCollection<Action> _queue = new();
     private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -14,8 +14,11 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, IAsyncDi
     private readonly Func<string?> _getDefaultEndpoint;
     private MuteRecoverySnapshot _snapshot = MuteRecoverySnapshot.NotInitialized;
     private MMDeviceEnumerator? _notifications;
+    // The default playback device whose volume is followed. Only the audio thread touches it.
+    private MMDevice? _volumeDevice;
     private bool _disposed;
     public event Action? EndpointsChanged;
+    public event Action<int>? SystemVolumeChanged;
     public event Action? RecoveryChanged;
     public MuteRecoverySnapshot Recovery => Volatile.Read(ref _snapshot);
 
@@ -45,6 +48,7 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, IAsyncDi
             {
                 _notifications = new MMDeviceEnumerator();
                 _notifications.RegisterEndpointNotificationCallback(this);
+                WatchSystemVolume();
             }
             return true;
         });
@@ -116,7 +120,55 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, IAsyncDi
             foreach (Action observer in changed.GetInvocationList())
                 try { observer(); } catch (Exception error) { AppPaths.Log(error.ToString()); }
     }
-    public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId) { if (flow == DataFlow.Render && role == Role.Console) EndpointsChanged?.Invoke(); }
+    public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+    {
+        if (flow != DataFlow.Render || role != Role.Console) return;
+        // Follow the volume of whichever device is now the default.
+        _ = InvokeAsync(() => { WatchSystemVolume(); return true; }).ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        EndpointsChanged?.Invoke();
+    }
+    public Task<int?> GetSystemVolumeAsync() => RunAsync<int?>(() =>
+    {
+        try { return _volumeDevice is { } device ? SystemVolume.FromScalar(device.AudioEndpointVolume.MasterVolumeLevelScalar) : null; }
+        catch (System.Runtime.InteropServices.COMException) { return null; }
+    });
+    // Runs on the audio thread. A missing default device is not an error: the
+    // next default-device change attaches again.
+    private void WatchSystemVolume()
+    {
+        ReleaseSystemVolume();
+        if (_notifications is null) return;
+        MMDevice? device = null;
+        try
+        {
+            device = _notifications.GetDefaultAudioEndpoint(DataFlow.Render, Role.Console);
+            device.AudioEndpointVolume.OnVolumeNotification += SystemVolumeNotified;
+            _volumeDevice = device;
+            PublishSystemVolume(SystemVolume.FromScalar(device.AudioEndpointVolume.MasterVolumeLevelScalar));
+        }
+        catch (System.Runtime.InteropServices.COMException error)
+        {
+            if (device is not null && !ReferenceEquals(device, _volumeDevice)) device.Dispose();
+            AppPaths.Log($"System volume unavailable: {error.Message}");
+        }
+    }
+    private void ReleaseSystemVolume()
+    {
+        if (_volumeDevice is not { } device) return;
+        _volumeDevice = null;
+        try { device.AudioEndpointVolume.OnVolumeNotification -= SystemVolumeNotified; }
+        catch (System.Runtime.InteropServices.COMException) { }
+        finally { device.Dispose(); }
+    }
+    // Windows calls this on its own thread for every step of a volume knob.
+    private void SystemVolumeNotified(AudioVolumeNotificationData data) => PublishSystemVolume(SystemVolume.FromScalar(data.MasterVolume));
+    private void PublishSystemVolume(int level)
+    {
+        if (SystemVolumeChanged is { } changed)
+            foreach (Action<int> observer in changed.GetInvocationList())
+                try { observer(level); } catch (Exception error) { AppPaths.Log(error.ToString()); }
+    }
     public void OnDeviceStateChanged(string deviceId, DeviceState newState) => EndpointsChanged?.Invoke();
     public void OnDeviceAdded(string deviceId) => EndpointsChanged?.Invoke();
     public void OnDeviceRemoved(string deviceId) => EndpointsChanged?.Invoke();
@@ -136,6 +188,7 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, IAsyncDi
                     {
                         try
                         {
+                            try { ReleaseSystemVolume(); } catch (Exception error) { AppPaths.Log(error.ToString()); }
                             if (_notifications is not null)
                                 try { _notifications.UnregisterEndpointNotificationCallback(this); }
                                 finally { _notifications.Dispose(); }

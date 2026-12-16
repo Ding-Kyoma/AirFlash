@@ -471,5 +471,8 @@
   "Audio chain": "オーディオ経路",
   "bit-exact": "ビット完全",
   "resampled": "リサンプリング済み",
-  "{0} one-frame corrections": "{0} 回の 1 フレーム補正"
+  "{0} one-frame corrections": "{0} 回の 1 フレーム補正",
+  "Windows volume": "Windows の音量",
+  "Control HomePod volume with the Windows volume": "Windows の音量で HomePod の音量を操作",
+  "Volume keys, volume knobs and the Windows volume slider set the HomePod volume while streaming. The volume of the default playback device is followed.": "配信中は、音量キー、音量ノブ、Windows の音量スライダーで HomePod の音量を設定します。既定の再生デバイスの音量に追従します。"
 }
