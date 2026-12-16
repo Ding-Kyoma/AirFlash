@@ -471,5 +471,8 @@
   "Audio chain": "音频链路",
   "bit-exact": "位精确",
   "resampled": "已重采样",
-  "{0} one-frame corrections": "{0} 次单帧校正"
+  "{0} one-frame corrections": "{0} 次单帧校正",
+  "Windows volume": "Windows 音量",
+  "Control HomePod volume with the Windows volume": "使用 Windows 音量控制 HomePod 音量",
+  "Volume keys, volume knobs and the Windows volume slider set the HomePod volume while streaming. The volume of the default playback device is followed.": "串流时，音量键、音量旋钮和 Windows 音量滑块会设置 HomePod 音量。跟随默认播放设备的音量。"
 }

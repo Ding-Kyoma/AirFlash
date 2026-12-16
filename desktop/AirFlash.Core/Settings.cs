@@ -105,6 +105,12 @@ public sealed class AppSettings : ObservableObject
     public bool CheckUpdatesOnStartup { get => _CheckUpdatesOnStartup; set => Set(ref _CheckUpdatesOnStartup, value); }
     private bool _MuteWhileStreaming = true;
     public bool MuteWhileStreaming { get => _MuteWhileStreaming; set => Set(ref _MuteWhileStreaming, value); }
+    private bool _FollowSystemVolume = false;
+    /// <summary>
+    /// Set the receiver's hardware volume from the Windows volume, so the
+    /// keyboard volume keys and knobs control HomePod directly.
+    /// </summary>
+    public bool FollowSystemVolume { get => _FollowSystemVolume; set => Set(ref _FollowSystemVolume, value); }
     private bool _AutoConnectOnDiscover = false;
     public bool AutoConnectOnDiscover { get => _AutoConnectOnDiscover; set => Set(ref _AutoConnectOnDiscover, value); }
     private bool _ForceReconnect = false;
@@ -245,6 +251,7 @@ public sealed class AppSettings : ObservableObject
     {
         SchemaVersion = source.SchemaVersion;
         StartAtLogin = source.StartAtLogin; CheckUpdatesOnStartup = source.CheckUpdatesOnStartup; MuteWhileStreaming = source.MuteWhileStreaming;
+        FollowSystemVolume = source.FollowSystemVolume;
         AutoConnectOnDiscover = source.AutoConnectOnDiscover; ForceReconnect = source.ForceReconnect;
         MaxReconnectAttempts = source.MaxReconnectAttempts; UiLanguage = source.UiLanguage; Theme = source.Theme;
         DiscoveryInterfaceId = source.DiscoveryInterfaceId;

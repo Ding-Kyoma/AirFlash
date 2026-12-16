@@ -471,5 +471,8 @@
   "Audio chain": "Cadeia de áudio",
   "bit-exact": "bit a bit",
   "resampled": "reamostrado",
-  "{0} one-frame corrections": "{0} correções de um quadro"
+  "{0} one-frame corrections": "{0} correções de um quadro",
+  "Windows volume": "Volume do Windows",
+  "Control HomePod volume with the Windows volume": "Controlar o volume do HomePod com o volume do Windows",
+  "Volume keys, volume knobs and the Windows volume slider set the HomePod volume while streaming. The volume of the default playback device is followed.": "As teclas de volume, os botões giratórios de volume e o controle de volume do Windows ajustam o volume do HomePod durante a transmissão. O volume do dispositivo de reprodução padrão é seguido."
 }
