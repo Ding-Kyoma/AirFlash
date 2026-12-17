@@ -333,7 +333,7 @@ public sealed class SessionTests
     public async Task ExportUsesReceiptHistoryForAnAcceptedReplyAndRequestHistoryOtherwise(string outcome)
     {
         var process = new FakeConnection();
-        var replacement = new FakeConnection();
+        var replacement = new FakeConnection(autoReady: false);
         var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         process.BeforeSend = async (command, cancellation) =>
@@ -363,9 +363,15 @@ public sealed class SessionTests
             {
                 await controller.StartAsync(Pod("next"), Settings());
                 await replacement.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                // Started signals the command write. Counter baselines only
+                // begin once the reader has accepted the streaming event.
+                replacement.Emit("streaming");
+                await Until(() => controller.Snapshot is { State: PlaybackState.Streaming, Receiver.Id: "next" });
                 replacement.Emit("capture_metrics", metrics: new { padded_frames = 0 });
                 replacement.Emit("capture_metrics", metrics: new { padded_frames = 99 });
                 await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 1);
+                var delta = Assert.Single(controller.Snapshot.Diagnostics!.CounterDeltaHistory!);
+                Assert.Equal(99UL, delta.Counters!["padded_frames"]);
             }
             release.TrySetResult();
             var text = await request.WaitAsync(TimeSpan.FromSeconds(2));
