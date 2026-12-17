@@ -326,6 +326,69 @@ public sealed class SessionTests
         Assert.Equal(result.Value.GetRawText(), (await controller.DiagnosticSnapshotAsync())!.Value.GetRawText());
     }
 
+    [Theory]
+    [InlineData("reply")]
+    [InlineData("write-failure")]
+    [InlineData("replacement")]
+    public async Task ExportUsesReceiptHistoryForAnAcceptedReplyAndRequestHistoryOtherwise(string outcome)
+    {
+        var process = new FakeConnection();
+        var replacement = new FakeConnection(autoReady: false);
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.BeforeSend = async (command, cancellation) =>
+        {
+            if (command.Command != "diag_summary") return;
+            sent.TrySetResult();
+            await release.Task.WaitAsync(cancellation);
+            if (outcome == "write-failure") throw new IOException("Synthetic export failure");
+        };
+        await using var controller = new SessionController(new FakeFactory(process, replacement), new FakeAudio(),
+            timing: Fast with { Read = TimeSpan.FromSeconds(10) }, sessionRecords: _ => { });
+        try
+        {
+            await controller.StartAsync(Pod(), Settings());
+            await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            void Emit(ulong value) => process.Emit("capture_metrics", metrics: new { padded_frames = value });
+            Emit(0); Emit(1);
+            await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 1);
+
+            var request = DiagnosticExport.ComposeAsync("test", "test", controller);
+            await sent.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Emit(3);
+            process.EmitData(new { @event = "diag_summary", id = process.DiagnosticIds.Single(), session = new { session_epoch = 1, marker = 1 } });
+            Emit(7);
+            await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 3);
+            if (outcome == "replacement")
+            {
+                await controller.StartAsync(Pod("next"), Settings());
+                await replacement.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                // Started signals the command write. Counter baselines only
+                // begin once the reader has accepted the streaming event.
+                replacement.Emit("streaming");
+                await Until(() => controller.Snapshot is { State: PlaybackState.Streaming, Receiver.Id: "next" });
+                replacement.Emit("capture_metrics", metrics: new { padded_frames = 0 });
+                replacement.Emit("capture_metrics", metrics: new { padded_frames = 99 });
+                await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 1);
+                var delta = Assert.Single(controller.Snapshot.Diagnostics!.CounterDeltaHistory!);
+                Assert.Equal(99UL, delta.Counters!["padded_frames"]);
+            }
+            release.TrySetResult();
+            var text = await request.WaitAsync(TimeSpan.FromSeconds(2));
+            using var bundle = JsonDocument.Parse(text);
+            Assert.Equal(outcome == "reply", bundle.RootElement.TryGetProperty("session", out _));
+            var history = bundle.RootElement.GetProperty("counter_delta_history");
+            Assert.Equal(outcome == "reply" ? new ulong[] { 1, 2 } : [1],
+                history.EnumerateArray().Select(item => item.GetProperty("counters").GetProperty("padded_frames").GetUInt64()));
+            Assert.DoesNotContain("127.0.0.1", text);
+            await controller.StopAsync();
+            using var cached = JsonDocument.Parse(await DiagnosticExport.ComposeAsync("test", "test", controller));
+            Assert.Equal(outcome == "reply", cached.RootElement.TryGetProperty("session", out _));
+            if (outcome == "reply") Assert.Equal(history.GetRawText(), cached.RootElement.GetProperty("counter_delta_history").GetRawText());
+        }
+        finally { release.TrySetResult(); }
+    }
+
     [Fact]
     public async Task ReconnectingToAnEngineWithTheSameEpochCannotReuseTheOldSummary()
     {

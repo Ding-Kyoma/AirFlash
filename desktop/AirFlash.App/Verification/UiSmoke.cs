@@ -654,6 +654,18 @@ internal static class UiSmoke
             Check(summary.GetProperty("counter_history_members").GetProperty(number).GetString() == "synthetic-a"
                 && summary.GetProperty("transport").GetProperty("members")[0].Text("host") == "synthetic-b",
                 "Copied history identifies a receiver that has left the current transport", checks);
+
+            var savedText = await File.ReadAllTextAsync(await app.ExportDiagnosticsAsync());
+            using var saved = JsonDocument.Parse(savedText);
+            if (!saved.RootElement.TryGetProperty("counter_delta_history", out var savedHistory))
+                throw new InvalidOperationException("Saved diagnostics are missing playback counter history.");
+            var savedMember = savedHistory.EnumerateArray()
+                .Single(report => report.Text("source") == "transport_metrics").GetProperty("members")[0];
+            Check(savedMember.GetProperty("member").GetRawText() == number
+                && savedMember.GetProperty("counters").Integer("retransmit_requests") == 1
+                && !saved.RootElement.TryGetProperty("counter_history_members", out _)
+                && !savedText.Contains("synthetic-a") && !savedText.Contains("synthetic-b"),
+                "Export preserves the anonymous member's counter change without either receiver host", checks);
         }
         finally { window.Close(); }
     }
