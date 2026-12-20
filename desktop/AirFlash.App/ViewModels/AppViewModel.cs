@@ -26,6 +26,11 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private long _eligibilityRevision;
     private int _pendingEligibility;
     private readonly DispatcherTimer _volumeTimer;
+    // Coalesces the bursts of Windows volume events that one turn of a knob produces.
+    private readonly DispatcherTimer _systemVolumeTimer;
+    private readonly ISystemVolumeSource? _systemVolume;
+    private int? _systemVolumeLevel;
+    private bool _systemVolumeSynced;
     private readonly DispatcherTimer _autoTimer;
     private readonly DispatcherTimer _startupDiscoveryTimer;
     private readonly DispatcherTimer _discoverySearchTimer;
@@ -255,6 +260,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         });
         _volumeTimer = new(TimeSpan.FromMilliseconds(200), DispatcherPriority.Background, async (_, _) => { _volumeTimer!.Stop(); try { await FlushVolumeAsync(); } catch (Exception error) { ShowError(error); } }, dispatcher);
         _volumeTimer.Stop();
+        _systemVolumeTimer = new(TimeSpan.FromMilliseconds(80), DispatcherPriority.Background, (_, _) => { _systemVolumeTimer!.Stop(); ApplySystemVolume(); }, dispatcher);
+        _systemVolumeTimer.Stop();
+        _systemVolume = audio as ISystemVolumeSource;
+        if (_systemVolume is not null) _systemVolume.SystemVolumeChanged += OnSystemVolumeChanged;
         _autoTimer = new(TimeSpan.FromMilliseconds(900), DispatcherPriority.Background, async (_, _) => { _autoTimer!.Stop(); try { await TryAutoConnectAsync(); } catch (Exception error) { ShowError(error); } }, dispatcher);
         _autoTimer.Stop();
         _startupDiscoveryTimer = new(TimeSpan.FromSeconds(10), DispatcherPriority.Background, (_, _) =>
@@ -552,6 +561,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         var previous = _snapshot;
         _snapshot = snapshot;
         RememberSessionVolume(snapshot);
+        SyncSystemVolume(snapshot);
         if (Session.RequiresManualReconnect) _autoSuppressed = true;
         RefreshGlobalLatency();
         Notify(nameof(Snapshot)); Notify(nameof(LatencyDetail)); Notify(nameof(PanelStatusDetail));
@@ -751,6 +761,47 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         _settings.Options(id).LastVolume = value;
         VolumeChanged();
     }
+    /// <summary>
+    /// Follow the Windows volume: every change of the default playback device's
+    /// volume sets the active receiver's hardware volume to the same level.
+    /// </summary>
+    private void OnSystemVolumeChanged(int level) => _dispatcher.BeginInvoke(() =>
+    {
+        if (_closing) return;
+        _systemVolumeLevel = level;
+        if (!_settings.FollowSystemVolume) return;
+        // Throttle rather than debounce, so HomePod follows while the knob is still turning.
+        if (!_systemVolumeTimer.IsEnabled) _systemVolumeTimer.Start();
+    });
+    private void ApplySystemVolume()
+    {
+        if (_closing || _resetting || !_settings.FollowSystemVolume || _systemVolumeLevel is not { } level) return;
+        foreach (var id in SystemVolume.Targets(_snapshot, level)) _ = SetFollowedVolumeAsync(id, level);
+    }
+    private async Task SetFollowedVolumeAsync(string id, int level)
+    {
+        try { await SetReceiverVolumeAsync(id, level); }
+        catch (Exception error) { AppPaths.Log("System volume follow failed: " + error); }
+    }
+    // A new session, or a setting that was just turned on, takes the current
+    // Windows volume once the receiver accepts volume changes.
+    private void SyncSystemVolume(SessionSnapshot snapshot)
+    {
+        if (!SystemVolume.Ready(snapshot)) { _systemVolumeSynced = false; return; }
+        if (_systemVolumeSynced || !_settings.FollowSystemVolume || _systemVolume is null) return;
+        _systemVolumeSynced = true;
+        _ = ReadSystemVolumeAsync();
+    }
+    private async Task ReadSystemVolumeAsync()
+    {
+        try
+        {
+            if (await _systemVolume!.GetSystemVolumeAsync() is not { } level || _closing) return;
+            _systemVolumeLevel = level;
+            ApplySystemVolume();
+        }
+        catch (Exception error) { AppPaths.Log("System volume read failed: " + error); }
+    }
     private void VolumeChanged() { _editRevision++; _volumeDirty = true; _volumeTimer.Stop(); if (!_closing) _volumeTimer.Start(); }
     public async Task FlushVolumeAsync()
     {
@@ -917,7 +968,9 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private async Task DisposeCoreAsync()
     {
         Session.InvalidateAutomaticRequests();
-        _closing = true; Updates.Dispose(); _volumeTimer.Stop(); _autoTimer.Stop(); _startupDiscoveryTimer.Stop(); _discoverySearchTimer.Stop(); _discovery.Dispose();
+        _closing = true; Updates.Dispose(); _volumeTimer.Stop(); _systemVolumeTimer.Stop();
+        if (_systemVolume is not null) _systemVolume.SystemVolumeChanged -= OnSystemVolumeChanged;
+        _autoTimer.Stop(); _startupDiscoveryTimer.Stop(); _discoverySearchTimer.Stop(); _discovery.Dispose();
         if (_recovery is not null) _recovery.RecoveryChanged -= RecoveryChanged;
         _nowPlayingStop.Cancel();
         await _nowPlayingWork;

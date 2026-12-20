@@ -471,5 +471,8 @@
   "Audio chain": "Audiokette",
   "bit-exact": "bitgenau",
   "resampled": "neu abgetastet",
-  "{0} one-frame corrections": "{0} Ein-Frame-Korrekturen"
+  "{0} one-frame corrections": "{0} Ein-Frame-Korrekturen",
+  "Windows volume": "Windows-Lautstärke",
+  "Control HomePod volume with the Windows volume": "HomePod-Lautstärke mit der Windows-Lautstärke steuern",
+  "Volume keys, volume knobs and the Windows volume slider set the HomePod volume while streaming. The volume of the default playback device is followed.": "Lautstärketasten, Lautstärkeregler und der Windows-Lautstärkeregler stellen beim Streamen die HomePod-Lautstärke ein. Es wird die Lautstärke des Standard-Wiedergabegeräts übernommen."
 }
