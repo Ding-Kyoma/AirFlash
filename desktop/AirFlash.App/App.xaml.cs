@@ -172,6 +172,10 @@ public partial class App : Application
     }
     private async void Quit()
     {
+        // Admission closes synchronously, even when the settings editor is saving.
+        // A failing UI observer must not prevent the remaining shutdown work.
+        try { _viewModel?.BeginShutdown(); }
+        catch (Exception error) { AppPaths.Log(error.ToString()); }
         if (_quitting) return; _quitting = true;
         await ShellShutdown.RunAsync(error => AppPaths.Log(error.ToString()), Shutdown,
             () => new ValueTask(_settings?.ViewModel.ApplicationCompleted ?? Task.CompletedTask),
