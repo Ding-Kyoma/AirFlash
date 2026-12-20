@@ -41,7 +41,17 @@ internal static class UiPairingInputs
             await CaseAsync("synthetic password", "synthetic password", PromptAction.EngineExit, checks, password: true);
             await CaseAsync("12-AB-34", "12-AB-34", PromptAction.Submit, checks, password: true);
             await CaseAsync("12-AB-34", "12-AB-34", PromptAction.Cancel, checks, password: true);
+            await CaseAsync(" \t\u00a0", " \t\u00a0", PromptAction.Submit, checks, password: true);
+            var boundary = new string('x', 256);
+            await CaseAsync(boundary, boundary, PromptAction.Submit, checks, InputMode.Typed, password: true);
+            foreach (var invalid in new[] { "before\0after", "before\rafter", "before\nafter", new string('é', 129) })
+                await CaseAsync(invalid, null, PromptAction.Submit, checks, password: true);
             if (useClipboard)
+            {
+                await CaseAsync(boundary, boundary, PromptAction.Submit, checks, InputMode.Clipboard, boundary, password: true);
+                await CaseAsync("  密  碼  ", "  密  碼  ", PromptAction.Submit, checks, InputMode.Clipboard, "  密  碼  ", password: true);
+                foreach (var separator in "\n\r\t\v\f\u0085\u2028\u2029")
+                    await CaseAsync($"before{separator}after", null, PromptAction.Submit, checks, InputMode.Clipboard, "", password: true);
                 foreach (var (text, inserted, pin) in new (string, string, string?)[]
                 {
                     ("12-34", "12-34", "1234"), ("1234", "1234", "1234"),
@@ -56,6 +66,7 @@ internal static class UiPairingInputs
                     // A single-line TextBox pastes only the prefix before a line break.
                     ("12\n34", "12", null), ("1234\n", "1234", "1234")
                 }) await CaseAsync(text, pin, PromptAction.Submit, checks, InputMode.Clipboard, inserted);
+            }
         }
         finally
         {
@@ -133,8 +144,29 @@ internal static class UiPairingInputs
                             var dismiss = UiSmoke.Descendants(dialog).OfType<Button>().Single(button => button.IsCancel);
                             if (password)
                             {
-                                Check(passwordBox is { MaxLength: 128 } && box is null, "Password pairing retains its separate password control", checks);
-                                passwordBox!.Password = text;
+                                Check(passwordBox is not null && box is null, "Password pairing retains its separate password control", checks);
+                                if (input == InputMode.Typed)
+                                {
+                                    Keyboard.Focus(passwordBox!);
+                                    Type(passwordBox!, "before\tafter");
+                                    Type(passwordBox!, "before\u2028after");
+                                    Check(passwordBox!.Password.Length == 0 && !pair.IsEnabled,
+                                        "Password compositions are rejected before the editor can alter them", checks);
+                                    Type(passwordBox!, text);
+                                    Check(passwordBox!.Password == text && pair.IsEnabled, "Password typing reaches the 256-byte boundary", checks);
+                                    Type(passwordBox, "y");
+                                    Check(passwordBox.Password == text + "y" && !pair.IsEnabled,
+                                        "Overlong password typing disables Pair without truncating the input", checks);
+                                    EditingCommands.Backspace.Execute(null, passwordBox);
+                                }
+                                else if (input == InputMode.Clipboard)
+                                {
+                                    RequireForkRunner();
+                                    System.Windows.Clipboard.SetText(text);
+                                    passwordBox!.Paste();
+                                    Check(passwordBox.Password == inserted, "Password paste preserves complete input or rejects it without submitting a prefix", checks);
+                                }
+                                else passwordBox!.Password = text;
                             }
                             else
                             {
@@ -152,7 +184,7 @@ internal static class UiPairingInputs
                                     // validation after text replacement; it does not execute a paste.
                                     box.Text = text;
                             }
-                            Check(pair.IsEnabled == (pin is not null), input switch
+                            Check(pair.IsEnabled == (pin is not null), password ? "Password enablement follows the native UTF-8 contract" : input switch
                             {
                                 InputMode.Clipboard => "PIN clipboard-paste enablement follows the resulting normalized ASCII length",
                                 InputMode.Typed => "PIN typed-input enablement follows normalized ASCII length",
@@ -161,6 +193,7 @@ internal static class UiPairingInputs
                             Volatile.Write(ref actionStarted, true);
                             if (action == PromptAction.Stop) stopTask = controller.StopAsync();
                             else if (action == PromptAction.EngineExit) factory.ExitDuringPairing();
+                            else if (password && pin is null) dialog.DialogResult = true; // Exercise the result guard even with Pair disabled.
                             else Invoke(action == PromptAction.Cancel || pin is null ? dismiss : pair);
                             handled.TrySetResult();
                         }
@@ -177,7 +210,7 @@ internal static class UiPairingInputs
                 Check(controller.Snapshot.State == PlaybackState.Streaming,
                     "An accepted synthetic PIN reaches Streaming rather than Error", checks);
                 Check(pins.Length == 1 && pins[0].GetProperty("params").Text("pin") == pin,
-                    password ? "Password pairing preserves letters and dashes in the pair_pin command" : "The modal dialog sends its normalized PIN in the real pair_pin command", checks);
+                    password ? "The modal dialog sends the exact receiver password in the pair_pin command" : "The modal dialog sends its normalized PIN in the real pair_pin command", checks);
                 Check(factory.Commands.Count(command => command.Text("command") == "start") == 1,
                     "Successful synthetic pairing advances to playback once", checks);
             }
@@ -231,7 +264,7 @@ internal static class UiPairingInputs
         Check(box.Text == "12-34" && pair.IsEnabled, "The typed dashed PIN remains ready for actual submission", checks);
     }
 
-    private static void Type(TextBox box, string text)
+    private static void Type(Control box, string text)
     {
         var composition = new TextComposition(InputManager.Current, box, text, TextCompositionAutoComplete.Off);
         TextCompositionManager.StartComposition(composition);
