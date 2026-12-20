@@ -137,7 +137,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private CancellationTokenSource? _lifetime;
     private Task? _work;
     private EngineShutdownException? _cleanupFailure;
-    public bool NeedsCleanup => _cleanupFailure is not null;
+    public bool NeedsCleanup => Volatile.Read(ref _cleanupFailure) is not null;
     private IEngineConnection? _connection;
     private string? _sessionId;
     private AppSettings _settings = new();
@@ -534,6 +534,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             catch (EngineShutdownException error)
             {
+                Volatile.Write(ref _cleanupFailure, error);
                 if (RecordFailure(epoch, error) is { } notice) Publish(epoch, PlaybackState.Error, FailureMessage(receiver, notice), failure: notice);
                 throw;
             }
@@ -542,34 +543,51 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         }, CancellationToken.None);
         return true;
     }
-    public async Task StopAsync()
+    public Task StopAsync() => StopCoreAsync(retryCleanup: true);
+    public Task StopForRestartAsync() => StopCoreAsync(retryCleanup: false);
+    private async Task StopCoreAsync(bool retryCleanup)
     {
         // A live command may hold _serial while waiting for the engine pipe.
         // Cancel the worker first so its disposal can interrupt that write.
+        var retry = retryCleanup ? Volatile.Read(ref _cleanupFailure) : null;
         CancellationTokenSource? lifetime;
         lock (_sync) { ++_explicitIntent; lifetime = _lifetime; }
         if (lifetime is not null)
             try { await lifetime.CancelAsync().ConfigureAwait(false); }
             catch (ObjectDisposedException) { }
         await _serial.WaitAsync().ConfigureAwait(false);
-        try { log?.Invoke("Session stop reason=user_stop"); await StopLockedAsync().ConfigureAwait(false); _receiver = null; Publish(_generation, PlaybackState.Idle); }
+        try { log?.Invoke("Session stop reason=user_stop"); await StopLockedAsync(retry).ConfigureAwait(false); _receiver = null; Publish(_generation, PlaybackState.Idle); }
         finally { _serial.Release(); }
     }
-    private async Task StopLockedAsync()
+    private async Task StopLockedAsync(EngineShutdownException? retry = null)
     {
+        // Only an explicit Stop can retry a failure that was known when it began.
+        var cleanup = Volatile.Read(ref _cleanupFailure);
+        if (cleanup is not null && !ReferenceEquals(cleanup, retry)) throw cleanup;
         lock (_sync) { ++_generation; _discoveredReceiver = null; _volumeEdit?.Cancel(); _volumeEdit?.Dispose(); _volumeEdit = null; _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear(); }
         if (_lifetime is not null) await _lifetime.CancelAsync().ConfigureAwait(false);
-        if (_cleanupFailure is { } cleanup)
-        {
-            await cleanup.Connection.DisposeAsync().ConfigureAwait(false);
-            _cleanupFailure = null; _work = null;
-        }
         if (_work is not null)
         {
+            // The worker publishes the failure before its final mute restoration.
+            // Join it before attempting disposal again, even if the retry also fails.
             try { await _work.ConfigureAwait(false); }
-            catch (EngineShutdownException error) { _cleanupFailure = error; throw; }
+            catch (EngineShutdownException error) when (ReferenceEquals(error, cleanup)) { }
+            catch (EngineShutdownException error)
+            {
+                // Joining the old worker advanced the generation. Its own publication
+                // may have been discarded, leaving a cancelled Pair displayed as idle.
+                if (RecordFailure(_generation, error) is { } notice)
+                    Publish(_generation, PlaybackState.Error, FailureMessage(_receiver, notice), failure: notice);
+                throw;
+            }
+            _work = null;
         }
-        _lifetime?.Dispose(); _lifetime = null; _work = null;
+        if (cleanup is not null)
+        {
+            await cleanup.Connection.DisposeAsync().ConfigureAwait(false);
+            Volatile.Write(ref _cleanupFailure, null);
+        }
+        _lifetime?.Dispose(); _lifetime = null;
         await RestoreAudioAsync().ConfigureAwait(false);
     }
     public async Task UpdateSettingsAsync(AppSettings settings)
@@ -577,6 +595,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         await _serial.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (NeedsCleanup) return;
             var old = _settings;
             if (_receiver is { IsSoftwareGroup: true } group && settings.SoftwareGroups.All(g => g.Id != group.Id))
             { await StopLockedAsync().ConfigureAwait(false); _receiver = null; _settings = settings.Clone(); Publish(_generation, PlaybackState.Idle); return; }
@@ -611,7 +630,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         await _serial.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_receiver is not { } previous) return;
+            if (NeedsCleanup || _receiver is not { } previous) return;
             if (Snapshot.IsActive && Snapshot.State != PlaybackState.Pairing && ConnectionChanges(previous, _settings, receiver, settings) is { Length: > 0 } changes)
                 await StartLockedAsync(receiver, settings, null, "settings_change", changes).ConfigureAwait(false);
             else
@@ -627,7 +646,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         }
         finally { _serial.Release(); }
     }
-    private bool OwnsDiscoverySnapshot(SessionSnapshot expected) => expected.Generation == _generation && expected.Receiver?.Id == _receiver?.Id
+    private bool OwnsDiscoverySnapshot(SessionSnapshot expected) => !NeedsCleanup && expected.Generation == _generation && expected.Receiver?.Id == _receiver?.Id
         && _receiver is not null && _snapshot.State is not (PlaybackState.Idle or PlaybackState.Pairing);
     private void RemapReceiverIdentities(Receiver previous, Receiver receiver)
     {

@@ -102,7 +102,7 @@ public partial class SoundGlowPanel : UserControl, IDisposable
         {
             var receiver = _app.Session.Snapshot.Receiver;
             if (_app.Session.FollowPlayerArtwork) await _app.Session.SetFollowPlayerArtworkAsync(false);
-            await _app.Session.StopAsync();
+            await _app.Session.StopForRestartAsync();
             _lastPalette = null; Swatch.Background = Brushes.Gray;
             if (!_disposed && receiver is not null) await _app.Session.StartAsync(receiver, _app.Settings.Clone());
             Append(L.Get("Reconnected with normal song information. HomePod may retain the previous cover."));
