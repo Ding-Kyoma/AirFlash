@@ -163,9 +163,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         }
     }
     public string ActionHint => _snapshot.State == PlaybackState.Error ? _snapshot.ActionHint : "";
-    public string ErrorDetails => _snapshot.State is PlaybackState.Error or PlaybackState.Preempted
-        ? _snapshot.Diagnostics?.LastFault?.Detail is { Length: > 0 } detail ? detail : _snapshot.Message
-        : Notice;
+    public string ErrorDetails => ErrorDetailsText.For(_snapshot, Notice);
     /// <summary>The receiver now belongs to another controller. Reconnecting is a
     /// deliberate user action, never the automatic transport retry.</summary>
     public bool CanReconnect => !_closing && !IsStopping && !Session.NeedsCleanup && MuteReady && Session.RequiresManualReconnect && _snapshot.Receiver is not null;
