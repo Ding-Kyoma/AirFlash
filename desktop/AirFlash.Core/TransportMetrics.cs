@@ -9,6 +9,11 @@ public sealed record MemberTransportMetrics(string Host, long? PacketsSent, long
 {
     /// <summary>Anonymous identifier used by this playback's retained counter changes.</summary>
     public long? HistoryMemberId { get; init; }
+    public long? RequestedPackets { get; init; }
+    public long? CoalescedRequests { get; init; }
+    public long? BackupPackets { get; init; }
+    public long? BackupErrors { get; init; }
+    public long? MinRepairSlackUs { get; init; }
     public long? FeedbackSuccesses { get; init; }
     public bool? PtpReady { get; init; }
     public bool? PtpRequired { get; init; }
@@ -27,6 +32,11 @@ public sealed record MemberTransportMetrics(string Host, long? PacketsSent, long
             media.Integer("retransmit_queue_drops"), media.Integer("retransmit_send_errors"), health.Number("feedback_rtt_ms"), health.Integer("feedback_failures"),
             health.Boolean("feedback_delayed"), health.Integer("event_messages"), media.Number("receiver_latency_ms"), media.Boolean("receiver_latency_estimated"))
             {
+                RequestedPackets = media.Integer("retransmit_requested_packets"),
+                CoalescedRequests = media.Integer("retransmit_coalesced"),
+                BackupPackets = media.Integer("retransmit_backups"),
+                BackupErrors = media.Integer("retransmit_backup_errors"),
+                MinRepairSlackUs = media.Integer("retransmit_min_slack_us"),
                 FeedbackSuccesses = health.Integer("feedback_successes"), PtpReady = member.Boolean("ptp_ready"), PtpRequired = member.Boolean("ptp_required"),
                 PtpOffsetNs = member.Number("ptp_offset_ns"), PtpRoundTripUs = member.Number("ptp_round_trip_us"),
                 PtpJitterUs = member.Number("ptp_jitter_us"), PtpLastExchangeAgeMs = member.Integer("ptp_last_exchange_age_ms")

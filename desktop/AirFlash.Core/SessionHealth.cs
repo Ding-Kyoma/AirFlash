@@ -44,6 +44,9 @@ public static class SessionHealth
     public const long IntervalMs = 60_000;
     /// <summary>A tight-target warning is worth repeating only every five minutes.</summary>
     public const long AdvisoryIntervalMs = 300_000;
+    public static string RepairSummary(MemberTransportMetrics member) =>
+        FormattableString.Invariant($"plan_ms={member.ReceiverLatencyMs:F1}; requests={member.RetransmitRequests}; requested_packets={member.RequestedPackets}; sent={member.RetransmitsSent}; coalesced={member.CoalescedRequests}; expired={member.RetransmitExpired}; missing={member.RetransmitMissing}; dropped={member.RetransmitQueueDrops}; errors={member.RetransmitSendErrors}; backups={member.BackupPackets}; backup_errors={member.BackupErrors}; min_slack_us={member.MinRepairSlackUs}");
+
     public static bool Due(long uptimeMs, long lastUptimeMs) => uptimeMs >= lastUptimeMs + IntervalMs;
     public static bool AdvisoryDue(long uptimeMs, long lastUptimeMs) => uptimeMs >= lastUptimeMs + AdvisoryIntervalMs;
     /// <summary>
