@@ -44,8 +44,17 @@ public static class SessionHealth
     public const long IntervalMs = 60_000;
     /// <summary>A tight-target warning is worth repeating only every five minutes.</summary>
     public const long AdvisoryIntervalMs = 300_000;
-    public static string RepairSummary(MemberTransportMetrics member) =>
-        FormattableString.Invariant($"plan_ms={member.ReceiverLatencyMs:F1}; requests={member.RetransmitRequests}; requested_packets={member.RequestedPackets}; sent={member.RetransmitsSent}; coalesced={member.CoalescedRequests}; expired={member.RetransmitExpired}; missing={member.RetransmitMissing}; dropped={member.RetransmitQueueDrops}; errors={member.RetransmitSendErrors}; backups={member.BackupPackets}; backup_errors={member.BackupErrors}; min_slack_us={member.MinRepairSlackUs}");
+    public static string RepairSummary(MemberTransportMetrics member)
+    {
+        static string Count(long? value) => value?.ToString(CultureInfo.InvariantCulture) ?? "—";
+        var plan = member.ReceiverLatencyMs?.ToString("F1", CultureInfo.InvariantCulture) ?? "—";
+        var summary = $"plan_ms={plan}; requests={Count(member.RetransmitRequests)}; requested_packets={Count(member.RequestedPackets)}; sent={Count(member.RetransmitsSent)}; expired={Count(member.RetransmitExpired)}; missing={Count(member.RetransmitMissing)}; dropped={Count(member.RetransmitQueueDrops)}; errors={Count(member.RetransmitSendErrors)}";
+        // New engine counters are optional; keep the log useful with older engines.
+        if (member.CoalescedRequests is not null || member.BackupPackets is not null ||
+            member.BackupErrors is not null || member.MinRepairSlackUs is not null)
+            summary += $"; coalesced={Count(member.CoalescedRequests)}; backups={Count(member.BackupPackets)}; backup_errors={Count(member.BackupErrors)}; min_slack_us={Count(member.MinRepairSlackUs)}";
+        return summary;
+    }
 
     public static bool Due(long uptimeMs, long lastUptimeMs) => uptimeMs >= lastUptimeMs + IntervalMs;
     public static bool AdvisoryDue(long uptimeMs, long lastUptimeMs) => uptimeMs >= lastUptimeMs + AdvisoryIntervalMs;

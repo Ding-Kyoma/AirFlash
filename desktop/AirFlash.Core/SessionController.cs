@@ -1334,7 +1334,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                     var sample = HealthSample.From(metrics, Snapshot.Metrics, Snapshot.TargetLatency);
                                     log?.Invoke($"Session health: {sample.Describe()}");
                                     foreach (var member in metrics.Members)
-                                        if (member.RequestedPackets is > 0)
+                                        if (member.RequestedPackets is > 0 || member.RetransmitRequests is > 0)
                                             log?.Invoke($"RTP repairs: host={member.Host}; {SessionHealth.RepairSummary(member)}");
                                     var tight = SessionHealth.LooksTight(sample, _previousHealth);
                                     _previousHealth = sample;
