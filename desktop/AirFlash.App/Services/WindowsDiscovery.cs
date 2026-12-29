@@ -353,10 +353,26 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
                 {
                     if (string.IsNullOrEmpty(announcement.Name)) continue;
                     if (announcement.Ttl == 0) { RemoveAdvertisementLocked(announcement.Name, work); continue; }
-                    if (_advertised.TryGetValue(announcement.Name, out var advertised)) advertised.Expires = now + TimeSpan.FromSeconds(Math.Min(announcement.Ttl, 86400u));
-                    else _advertised[announcement.Name] = new(announcement.Name, owner.Type, now + TimeSpan.FromSeconds(Math.Min(announcement.Ttl, 86400u)), now);
-                    if (_records.TryGetValue(announcement.Name, out var cached))
-                        _records[announcement.Name] = cached with { Expires = _advertised[announcement.Name].Expires };
+                    var expires = now + TimeSpan.FromSeconds(Math.Min(announcement.Ttl, 86400u));
+                    if (!_advertised.TryGetValue(announcement.Name, out var advertised))
+                        _advertised[announcement.Name] = advertised = new(announcement.Name, owner.Type, expires, now);
+                    else advertised.Expires = expires;
+                    if (announcement.Record is { } record && announcement.RecordTtl > 0 &&
+                        record.Instance.Equals(announcement.Name, StringComparison.OrdinalIgnoreCase) &&
+                        record.ServiceType.Equals(owner.Type, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (_pending.Remove(announcement.Name, out var pending)) RetireLocked(pending, work);
+                        advertised.LastToken = 0;
+                        advertised.Failures = 0;
+                        advertised.ConcurrencyDeferredSince = null;
+                        // Do not start a potentially hanging helper while the browse
+                        // data is fresh. A PTR alone cannot renew its SRV/TXT/A.
+                        var validUntil = now + TimeSpan.FromSeconds(Math.Min(announcement.RecordTtl, 86400u));
+                        advertised.NextAttempt = validUntil;
+                        CacheLocked(advertised, record, work, validUntil);
+                    }
+                    else if (_records.TryGetValue(announcement.Name, out var cached))
+                        _records[announcement.Name] = cached with { Expires = cached.BrowseLimit < expires ? cached.BrowseLimit.Value : expires };
                 }
                 ScheduleLocked(now, work);
             }
@@ -393,15 +409,21 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
                 advertisement.NextAttempt = now + _policy.RefreshInterval;
                 _pending.Remove(owner.Name);
                 RetireLocked(owner, work);
-                if (!_records.TryGetValue(owner.Name, out var previous) || !Equal(previous.Record, record))
-                {
-                    work.Logs.Add("Discovery resolved: " + Describe(record));
-                    work.Publish = true;
-                }
-                _records[owner.Name] = new(record, advertisement.Expires);
+                CacheLocked(advertisement, record, work);
             }
         }
         Run(work);
+    }
+
+    private void CacheLocked(Advertisement advertisement, ServiceRecord record, Work work, TimeSpan? browseLimit = null)
+    {
+        if (!_records.TryGetValue(advertisement.Name, out var previous) || !Equal(previous.Record, record))
+        {
+            work.Logs.Add("Discovery resolved: " + Describe(record));
+            work.Publish = true;
+        }
+        var expires = browseLimit < advertisement.Expires ? browseLimit.Value : advertisement.Expires;
+        _records[advertisement.Name] = new(record, expires, browseLimit);
     }
 
     private void RemoveAdvertisementLocked(string name, Work work)
@@ -733,7 +755,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
         public int Failures { get; set; }
         public long LastToken { get; set; }
     }
-    private sealed record CachedRecord(ServiceRecord Record, TimeSpan Expires);
+    private sealed record CachedRecord(ServiceRecord Record, TimeSpan Expires, TimeSpan? BrowseLimit);
     private sealed class Browser(string type)
     {
         public string Type { get; } = type;

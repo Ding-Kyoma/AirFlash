@@ -12,6 +12,73 @@ public sealed class WindowsDiscoveryTests
     private static ServiceRecord Record(string address = "192.0.2.10") => new(Name, Type, address, 7000,
         new Dictionary<string, string> { ["deviceid"] = "synthetic-device" });
     [Fact]
+    public void CompleteBrowseRetiresPendingResolveAndOnlyFreshDataRenewsTheEndpoint()
+    {
+        const string name = "Спальня." + Type;
+        var api = new FakeDns();
+        var time = new ManualTime();
+        using var discovery = Create(api, time);
+        var catalogs = new List<IReadOnlyList<Receiver>>();
+        var failures = new List<string>();
+        discovery.Changed += catalogs.Add;
+        discovery.Failed += failures.Add;
+        discovery.Start();
+        var browse = api.Browsers[0];
+        var ptr = new DnsAnnouncement(name, 120);
+        var record = Record() with { Instance = name };
+        var complete = new DnsAnnouncement(name, 120, record, 45);
+        browse.Announce(0, ptr);
+        var pending = Assert.Single(api.Resolvers);
+        browse.Announce(0, complete);
+        Assert.Equal(1, pending.Stops);
+        pending.Resolve(0, record with { Address = "192.0.2.99" });
+        time.Advance(TimeSpan.FromSeconds(25));
+        discovery.Tick();
+        browse.Announce(0, complete);
+        Assert.Equal(record.Address, Assert.Single(Assert.Single(catalogs)).Address);
+        time.Advance(TimeSpan.FromSeconds(44));
+        browse.Announce(0, ptr);
+        discovery.Tick();
+        Assert.Single(api.Resolvers);
+        Assert.Single(catalogs);
+        Assert.Empty(failures);
+        time.Advance(TimeSpan.FromSeconds(1));
+        discovery.Tick();
+        Assert.Empty(catalogs[^1]);
+        Assert.Equal(2, api.Resolvers.Count);
+        api.Resolvers[^1].Resolve(0, record with { Address = "192.0.2.20" });
+        Assert.Equal("192.0.2.20", Assert.Single(catalogs[^1]).Address);
+    }
+
+    [Fact]
+    public void UnicodeBrowseRespectsPtrExpiryGoodbyeAndInterfaceChanges()
+    {
+        const string name = "卧室." + Type;
+        var api = new FakeDns();
+        var time = new ManualTime();
+        using var discovery = Create(api, time);
+        IReadOnlyList<Receiver> catalog = [];
+        discovery.Changed += receivers => catalog = receivers;
+        discovery.Start();
+        var browse = api.Browsers[0];
+        var complete = new DnsAnnouncement(name, 10, Record() with { Instance = name }, 120);
+        browse.Announce(0, complete);
+        Assert.Single(catalog);
+        time.Advance(TimeSpan.FromSeconds(10));
+        discovery.Tick();
+        Assert.Empty(catalog);
+        browse.Announce(0, complete);
+        Assert.Single(catalog);
+        browse.Announce(0, complete with { Ttl = 0 });
+        Assert.Empty(catalog);
+        browse.Announce(0, complete);
+        discovery.SetInterface("other");
+        browse.Announce(0, complete);
+        Assert.Empty(catalog);
+        Assert.Empty(api.Resolvers);
+    }
+
+    [Fact]
     public void MissingDnsEntryPointsReportsFailureWithoutOpeningQueries()
     {
         var api = new FakeDns(); using var discovery = Create(api, dnsAvailable: () => false);

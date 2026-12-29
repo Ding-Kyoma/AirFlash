@@ -353,18 +353,75 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
             return new(Name, _type, new IPAddress(address).ToString(), info.Port, txt);
         }
 
-        private static IReadOnlyList<DnsAnnouncement> ReadRecords(IntPtr records)
+        private IReadOnlyList<DnsAnnouncement> ReadRecords(IntPtr records)
         {
+            // Windows may never finish resolving a Unicode instance. The browse
+            // response can already contain its entire PTR -> SRV/TXT -> A chain.
+            // Index only this callback's records; the native list is freed on return.
             var result = new List<DnsAnnouncement>();
+            var services = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
+            var texts = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
+            var addresses = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
             var visited = new HashSet<IntPtr>();
             for (var item = records; item != IntPtr.Zero && visited.Count < 1024 && visited.Add(item); item = Marshal.ReadIntPtr(item))
             {
-                if ((ushort)Marshal.ReadInt16(item, 16) != 12) continue;
-                var name = Marshal.PtrToStringUni(Marshal.ReadIntPtr(item, 32));
-                // DNS_RECORDW: flags at20, dwTtl at24, PTR union pointer at32 (x64).
-                if (!string.IsNullOrEmpty(name)) result.Add(new(name, unchecked((uint)Marshal.ReadInt32(item, 24))));
+                // x64 DNS_RECORDW: owner at 8, type/length at 16/18, TTL at 24, Data at 32.
+                var kind = Marshal.ReadInt16(item, 16);
+                if (kind is not (1 or 12 or 16 or 33)) continue;
+                var owner = ReadName(item, 8);
+                if (kind == 12)
+                {
+                    if (DataLength(item) < IntPtr.Size || owner.Length != 0 && !owner.Equals(_type, StringComparison.OrdinalIgnoreCase)) continue;
+                    var name = ReadName(item, 32);
+                    if (name.Length != 0) result.Add(new(name, Ttl(item)));
+                    continue;
+                }
+                if (owner.Length == 0) continue;
+                var index = kind switch { 1 => addresses, 16 => texts, _ => services };
+                // Let the normal resolver choose between multiple answers.
+                if (!index.TryAdd(owner, item)) index[owner] = IntPtr.Zero;
+            }
+            for (var i = 0; i < result.Count; i++)
+            {
+                var ptr = result[i];
+                if (ptr.Ttl == 0 || System.Text.Ascii.IsValid(ptr.Name) ||
+                    !ptr.Name.EndsWith("." + _type, StringComparison.OrdinalIgnoreCase)) continue;
+                var srv = services.GetValueOrDefault(ptr.Name);
+                var txt = texts.GetValueOrDefault(ptr.Name);
+                if (srv == IntPtr.Zero || DataLength(srv) < 16 || txt == IntPtr.Zero || DataLength(txt) < 8) continue;
+                var port = unchecked((ushort)Marshal.ReadInt16(srv, 44));
+                var address = addresses.GetValueOrDefault(ReadName(srv, 32));
+                if (port == 0 || address == IntPtr.Zero || DataLength(address) < 4) continue;
+                var ttl = Math.Min(Ttl(srv), Math.Min(Ttl(txt), Ttl(address)));
+                if (ttl == 0 || ReadTxt(txt) is not { } fields) continue;
+                var bytes = new byte[4];
+                Marshal.Copy(address + 32, bytes, 0, bytes.Length);
+                result[i] = ptr with { Record = new(ptr.Name, _type, new IPAddress(bytes).ToString(), port, fields), RecordTtl = ttl };
             }
             return result;
+
+            static string ReadName(IntPtr item, int offset) => Marshal.PtrToStringUni(Marshal.ReadIntPtr(item, offset))?.TrimEnd('.') ?? "";
+            static uint Ttl(IntPtr item) => unchecked((uint)Marshal.ReadInt32(item, 24));
+        }
+
+        private static int DataLength(IntPtr item) => unchecked((ushort)Marshal.ReadInt16(item, 18));
+
+        private static Dictionary<string, string>? ReadTxt(IntPtr item)
+        {
+            // DNS_TXT_DATAW stores the pointer array inline after an aligned DWORD.
+            var count = Marshal.ReadInt32(item, 32);
+            if (count is <= 0 or > 256 || DataLength(item) < 8 + count * IntPtr.Size) return null;
+            var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < count; i++)
+            {
+                var text = Marshal.PtrToStringUni(Marshal.ReadIntPtr(item, 40 + i * IntPtr.Size));
+                if (string.IsNullOrEmpty(text)) return null;
+                var separator = text.IndexOf('=');
+                var key = separator < 0 ? text : text[..separator];
+                var value = separator < 0 ? "" : text[(separator + 1)..];
+                if (key.Length is 0 or > 4096 || value.Length > 4096 || !fields.TryAdd(key, value)) return null;
+            }
+            return fields;
         }
 
         private void ExitCallback()

@@ -1,7 +1,7 @@
 using AirFlash.Core;
 namespace AirFlash.App.Services;
 
-internal sealed record DnsAnnouncement(string Name, uint Ttl);
+internal sealed record DnsAnnouncement(string Name, uint Ttl, ServiceRecord? Record = null, uint RecordTtl = 0);
 internal interface IDnsServiceOperation
 {
     long Token { get; }
