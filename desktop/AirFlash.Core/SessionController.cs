@@ -1264,6 +1264,12 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                 catch (Exception error) { log?.Invoke($"Remote command {command.Name} failed: {error.Message}"); }
                             }
                         }
+                        else if (kind == "warning" && item.Text("code") == "member_setup_retry" && item.Text("phase") == "info")
+                        {
+                            // A successful retry has no matching recovery event. Keep the
+                            // attempt details in the log without latching a Monitor warning.
+                            log?.Invoke($"Engine warning: {item}");
+                        }
                         else if (kind == "warning" && (startedAt != 0 || item.Text("code") == "forced_latency_below_minimum"))
                         {
                             var notice = EngineNotice.Parse(item);

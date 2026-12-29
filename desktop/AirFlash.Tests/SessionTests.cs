@@ -2095,6 +2095,28 @@ public sealed class SessionTests
         Assert.Equal(3, factory.OpenCount); Assert.True(first.Disposed); Assert.True(second.Disposed); Assert.Equal(2, stream.Commands.Single(c => c.Command == "start").Parameters.GetProperty("peers").GetArrayLength());
     }
     [Fact]
+    public async Task InfoRetryIsLoggedWithoutLeavingAWarningAfterStreamingStarts()
+    {
+        var process = new FakeConnection(false);
+        var log = new ConcurrentQueue<string>();
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), log.Enqueue, timing: Fast);
+        await controller.StartAsync(Pod(), Settings());
+        await process.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        process.EmitData(new
+        {
+            @event = "warning", code = "member_setup_retry", channel = "setup", phase = "info",
+            message = "GET /info: control read timeout", attempt = 1, read_timeout_ms = 4000,
+            retry_read_timeout_ms = 8000, recovered = false
+        });
+        process.Emit("streaming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var retry = Assert.Single(log, line => line.Contains("member_setup_retry"));
+        Assert.Contains("GET /info: control read timeout", retry);
+        Assert.Contains("retry_read_timeout_ms", retry);
+        Assert.Empty(controller.Snapshot.Diagnostics!.Warnings!);
+        Assert.Null(controller.Snapshot.CurrentFault);
+    }
+    [Fact]
     public async Task RecoverableWarningsAndTransportMetricsDoNotRestartOrUnmute()
     {
         var process = new FakeConnection(); var factory = new FakeFactory(process); var audio = new FakeAudio();

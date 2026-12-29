@@ -5,7 +5,7 @@ use crate::{
     crypto::derive,
     preemption,
     rtp::{self, FRAMES, PCM_BYTES, Packetizer},
-    rtsp::{Cancellation, Connection},
+    rtsp::{Cancellation, Connection, DEFAULT_TIMEOUT, WireError},
     telemetry::TimelineResetReason,
     transport::{
         EventWorker, Fault, FeedbackTiming, FeedbackWorker, Health, MediaSchedule, MediaTransport,
@@ -617,10 +617,17 @@ struct MemberProbe {
 }
 
 impl MemberProbe {
-    fn connect(peer: &Peer, cancel: Cancellation, emit: &dyn Fn(Json)) -> Result<Self> {
+    fn connect(
+        peer: &Peer,
+        cancel: Cancellation,
+        emit: &dyn Fn(Json),
+        read_timeout: Duration,
+    ) -> Result<Self> {
         let mut conn = Connection::connect(SocketAddr::new(peer.host, peer.port), cancel)?;
         emit(json!({"event":"phase","host":peer.host,"phase":"info"}));
-        let info = conn.request("GET", "/info", &[], &[])?.plist()?;
+        let info = conn
+            .request_with_read_timeout("GET", "/info", &[], &[], None, read_timeout)?
+            .plist()?;
         let fingerprint =
             crate::profile::CompatFingerprint::from_info(&info, &peer.profile, &peer.codecs);
         Ok(Self {
@@ -1355,23 +1362,48 @@ impl Drop for Member {
     }
 }
 
-/// Probe one member's `/info`, retrying a transient connection failure exactly
-/// like the old single-phase connect did.
-fn probe_member(peer: &Peer, cancel: &Cancellation, emit: &dyn Fn(Json)) -> Result<MemberProbe> {
+/// A slow solo receiver gets more time on the existing fresh-connection retry.
+/// Keep group setup bounded and leave all other control requests unchanged.
+fn info_retry_timeout(single: bool, error: &anyhow::Error) -> Duration {
+    if single
+        && matches!(
+            error.downcast_ref::<WireError>(),
+            Some(WireError::ReadTimeout)
+        )
+    {
+        Duration::from_secs(8)
+    } else {
+        DEFAULT_TIMEOUT
+    }
+}
+
+fn probe_member(
+    peer: &Peer,
+    single: bool,
+    cancel: &Cancellation,
+    emit: &dyn Fn(Json),
+) -> Result<MemberProbe> {
     let mut attempt = 0;
+    let mut read_timeout = DEFAULT_TIMEOUT;
     loop {
-        match MemberProbe::connect(peer, cancel.clone(), emit) {
+        match MemberProbe::connect(peer, cancel.clone(), emit, read_timeout) {
             Ok(probe) => return Ok(probe),
-            Err(error) if attempt < MEMBER_SETUP_RETRIES => {
+            Err(error) if attempt < MEMBER_SETUP_RETRIES && !cancel.is_cancelled() => {
                 attempt += 1;
+                let retry_timeout = info_retry_timeout(single, &error);
                 emit(json!({
                     "event": "warning",
                     "host": peer.host.to_string(),
                     "channel": "setup",
                     "code": "member_setup_retry",
+                    "phase": "info",
+                    "attempt": attempt,
+                    "read_timeout_ms": read_timeout.as_millis(),
+                    "retry_read_timeout_ms": retry_timeout.as_millis(),
                     "recovered": false,
-                    "message": error.to_string(),
+                    "message": format!("{error:#}"),
                 }));
+                read_timeout = retry_timeout;
                 std::thread::sleep(MEMBER_SETUP_RETRY_DELAY);
             }
             Err(error) => return Err(Fault::from_setup_error(peer.host, &error).into()),
@@ -1979,9 +2011,10 @@ fn run_stream(
     if options.intent == StartIntent::Automatic {
         require_free_receivers(&options.peers, cancel, emit)?;
     }
+    let single = options.peers.len() == 1 && matches!(options.group_mode.as_str(), "" | "single");
     for peer in &options.peers {
         cancel.check()?;
-        probes.push(probe_member(peer, cancel, &emit)?);
+        probes.push(probe_member(peer, single, cancel, &emit)?);
     }
     let fingerprints: Vec<_> = probes
         .iter()
@@ -2033,7 +2066,7 @@ fn run_stream(
         let member = loop {
             let current = match probe.take() {
                 Some(current) => current,
-                None => probe_member(peer, cancel, &emit)?,
+                None => probe_member(peer, single, cancel, &emit)?,
             };
             match Member::connect(
                 current,
@@ -4036,6 +4069,112 @@ mod tests {
         assert!(compat.uses_ptp());
         assert_eq!(compat.timing_protocol(), "PTP");
     }
+    fn info_listener() -> (std::net::TcpListener, Peer) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer: Peer = serde_json::from_value(json!({
+            "host": "127.0.0.1", "port": listener.local_addr().unwrap().port()
+        }))
+        .unwrap();
+        (listener, peer)
+    }
+
+    #[test]
+    fn single_setup_recovers_when_only_the_retry_answers_info_after_five_seconds() {
+        let (listener, peer) = info_listener();
+        let worker = thread::spawn(move || {
+            let accept_info = || {
+                let (socket, _) = listener.accept().unwrap();
+                let mut conn = Connection::from_stream(socket, Cancellation::default()).unwrap();
+                let request = conn.read().unwrap();
+                assert_eq!(request.first, "GET /info RTSP/1.0");
+                assert_eq!(request.headers["cseq"], "1");
+                conn
+            };
+            let reply = |conn: &mut Connection| {
+                let mut body = Vec::new();
+                Value::Dictionary(Dictionary::new())
+                    .to_writer_binary(&mut body)
+                    .unwrap();
+                let mut response = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                response.extend(body);
+                conn.write(&response).unwrap();
+            };
+            reply(&mut accept_info()); // Desktop capability query succeeds.
+            let _silent = accept_info(); // First setup connection stays open without answering.
+            let mut retry = accept_info();
+            thread::sleep(Duration::from_secs(5));
+            reply(&mut retry);
+        });
+        let cancel = Cancellation::default();
+        crate::receiver_capabilities::query(&peer, cancel.clone()).unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
+        let probe =
+            probe_member(&peer, true, &cancel, &|event| events.borrow_mut().push(event)).unwrap();
+        assert!(probe.info.as_dictionary().is_some());
+        worker.join().unwrap();
+        let events = events.into_inner();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["code"], "member_setup_retry");
+        assert_eq!(events[1]["message"], "GET /info: control read timeout");
+        assert_eq!(events[1]["attempt"], 1);
+        assert_eq!(events[1]["read_timeout_ms"], 4000);
+        assert_eq!(events[1]["retry_read_timeout_ms"], 8000);
+    }
+
+    #[test]
+    fn unanswered_info_still_reports_the_original_setup_fault_after_one_retry() {
+        // Keep the listener open. TCP connects, but neither request gets a reply.
+        let (_listener, peer) = info_listener();
+        let events = std::cell::RefCell::new(Vec::new());
+        let error = probe_member(&peer, true, &Cancellation::default(), &|event| {
+            events.borrow_mut().push(event)
+        })
+        .err()
+        .unwrap();
+        let fault = error.downcast_ref::<Fault>().unwrap();
+        assert_eq!(fault.code, "read_timeout");
+        assert_eq!(fault.channel, "setup");
+        assert_eq!(fault.host, peer.host.to_string());
+        assert_eq!(fault.message, "GET /info: control read timeout");
+        assert!(fault.retryable);
+        let events = events.into_inner();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["event"], "phase");
+        assert_eq!(events[1]["code"], "member_setup_retry");
+        assert_eq!(events[2]["event"], "phase");
+    }
+
+    #[test]
+    fn only_solo_info_read_timeouts_extend_the_retry() {
+        let timeout = anyhow::Error::new(WireError::ReadTimeout).context("GET /info");
+        assert_eq!(info_retry_timeout(false, &timeout), DEFAULT_TIMEOUT);
+        for error in [
+            anyhow::Error::new(WireError::Authentication),
+            anyhow::Error::new(WireError::PeerClosed),
+            anyhow::anyhow!("GET /info: RTSP/1.0 403 Forbidden"),
+            anyhow::anyhow!("GET /info: control read timeout"),
+        ] {
+            assert_eq!(info_retry_timeout(true, &error), DEFAULT_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn cancelling_an_info_request_does_not_schedule_a_retry() {
+        let (_listener, peer) = info_listener();
+        let cancel = Cancellation::default();
+        let error = probe_member(&peer, true, &cancel, &|event| {
+            assert_eq!(event["event"], "phase");
+            cancel.cancel();
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.downcast_ref::<Fault>().unwrap().code, "cancelled");
+    }
+
     // A minimal live-status probe target: one fresh TCP connection, one
     // `GET /info`, one binary plist. `status_flags = None` omits the field.
     fn status_probe_server(status_flags: Option<u64>) -> (SocketAddr, JoinHandle<()>) {

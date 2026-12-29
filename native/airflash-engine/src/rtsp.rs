@@ -84,6 +84,7 @@ impl Message {
 }
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(4);
 pub struct Connection {
     socket: TcpStream,
     pending: Vec<u8>,
@@ -118,7 +119,7 @@ impl Connection {
             rx: None,
             cseq: 0,
             cancel,
-            timeout: Duration::from_secs(4),
+            timeout: DEFAULT_TIMEOUT,
             unsolicited: VecDeque::new(),
             close_requested: false,
             receiver_ended: Arc::default(),
@@ -377,8 +378,21 @@ impl Connection {
         body: &[u8],
         cancellation: Option<&Cancellation>,
     ) -> Result<Message> {
+        self.request_with_read_timeout(method, path, headers, body, cancellation, self.timeout)
+    }
+    /// Override only this response deadline. Writes and subsequent requests keep
+    /// the connection's normal timeout.
+    pub(crate) fn request_with_read_timeout(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        cancellation: Option<&Cancellation>,
+        read_timeout: Duration,
+    ) -> Result<Message> {
         self.begin_request(method, path, headers, body)?;
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now() + read_timeout;
         let response = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let response = self.read_for(remaining, cancellation)?.ok_or(WireError::ReadTimeout)
