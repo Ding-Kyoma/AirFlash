@@ -2832,12 +2832,8 @@ pub(crate) mod tests {
             clear_pipeline(&mut pipeline, Some(&mut mixer));
             pipeline.rebind(&mut mixer, reopened, true).unwrap();
             let input = direct(pipeline.chunk);
-            for i in 0..pipeline.chunk {
-                pipeline.push(
-                    i as u64 * 1_000_000_000 / u64::from(rate),
-                    input[0][i],
-                    input[1][i],
-                );
+            for (i, (&left, &right)) in input[0].iter().zip(&input[1]).enumerate() {
+                pipeline.push(i as u64 * 1_000_000_000 / u64::from(rate), left, right);
             }
             {
                 let mut state = source.state.lock().unwrap();

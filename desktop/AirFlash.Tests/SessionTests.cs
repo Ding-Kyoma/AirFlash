@@ -884,8 +884,42 @@ public sealed class SessionTests
         Assert.False(await controller.TryStartAutomaticAsync(request, Pod("other"), Settings()));
         await attempt.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
         Assert.Equal("automatic", Assert.Single(attempt.Commands, c => c.Command == "start").Parameters.Text("intent"));
+        Assert.True(attempt.Commands.Single(c => c.Command == "start").Parameters.Boolean("wait_for_release"));
         Assert.Equal("a", controller.Snapshot.Receiver?.Id);
         Assert.Equal(startInError ? 2 : 1, factory.OpenCount);
+    }
+
+    [Fact]
+    public async Task AutomaticStartWithOlderEngineOmitsReleaseWait()
+    {
+        var engine = new FakeConnection { SupportsReleaseWait = false };
+        await using var controller = new SessionController(new FakeFactory(engine), new FakeAudio(), timing: Fast);
+        await controller.StartAsync(Pod(), Settings(), SessionStartIntent.Automatic);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var start = Assert.Single(engine.Commands, c => c.Command == "start").Parameters;
+        Assert.Equal("automatic", start.Text("intent"));
+        Assert.False(start.TryGetProperty("wait_for_release", out _));
+    }
+
+    [Fact]
+    public async Task ReleaseWaitExtendsConnectDeadlineOnlyOnceAndDoesNotLatchWarnings()
+    {
+        var clock = new ManualDeadlineClock();
+        var logs = new ConcurrentQueue<string>();
+        var engine = new FakeConnection(false);
+        await using var controller = new SessionController(new FakeFactory(engine), new FakeAudio(), logs.Enqueue,
+            SessionTiming.Default, clock: clock);
+        await controller.StartAsync(Pod(), Settings(), SessionStartIntent.Automatic);
+        await engine.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        engine.Emit("resuming");
+        for (var i = 0; i < 2; i++)
+            engine.EmitData(new { @event = "warning", code = "automatic_start_probe", waiting_for_release = true });
+        await Until(() => logs.Count(s => s.Contains("automatic_start_probe")) == 2 && clock.ArmedDelay is not null);
+        Assert.InRange(clock.ArmedDelay!.Value.TotalSeconds, 80, 85);
+        engine.Emit("streaming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Empty(controller.Snapshot.Diagnostics!.Warnings ?? []);
+        Assert.False(controller.RequiresManualReconnect);
     }
 
     [Theory]
@@ -1299,6 +1333,9 @@ public sealed class SessionTests
         await controller.UpdateSettingsAsync(settings);
         Assert.Equal(2, factory.OpenCount); Assert.True(first.Disposed); Assert.False(second.Disposed);
         Assert.Equal("127.0.0.2", second.Commands.Single(c => c.Command == "start").Parameters.GetProperty("peers")[0].Text("host"));
+        var restart = second.Commands.Single(c => c.Command == "start").Parameters;
+        Assert.Equal("automatic", restart.Text("intent"));
+        Assert.True(restart.Boolean("wait_for_release"));
         Assert.Contains(logs, message => message.Contains("reason=settings_change") && message.Contains("changed_fields="));
     }
     [Fact]
@@ -1561,6 +1598,8 @@ public sealed class SessionTests
         await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(2)); Assert.True(first.Disposed); Assert.NotEqual(first.Session, second.Session);
         Assert.Equal("manual", first.Commands.Single(c => c.Command == "start").Parameters.Text("intent"));
         Assert.Equal("automatic", second.Commands.Single(c => c.Command == "start").Parameters.Text("intent"));
+        Assert.Null(first.Commands.Single(c => c.Command == "start").Parameters.Boolean("wait_for_release"));
+        Assert.Null(second.Commands.Single(c => c.Command == "start").Parameters.Boolean("wait_for_release"));
     }
     [Theory]
     [InlineData("preempted")]
@@ -2567,6 +2606,7 @@ public sealed class SessionTests
     {
         private readonly object _gate = new();
         private readonly List<ManualTimer> _timers = [];
+        public TimeSpan? ArmedDelay { get { lock (_gate) return _timers.SingleOrDefault(t => t.Armed)?.Delay; } }
         private long _ticks;
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => Interlocked.Read(ref _ticks);
@@ -2593,12 +2633,14 @@ public sealed class SessionTests
         private sealed class ManualTimer(ManualDeadlineClock owner, TimerCallback callback, object? state) : ITimer
         {
             public bool Armed;
+            public TimeSpan Delay;
             public bool Change(TimeSpan dueTime, TimeSpan period)
             {
                 Assert.Equal(Timeout.InfiniteTimeSpan, period);
                 lock (owner._gate)
                 {
                     if (!owner._timers.Contains(this)) return false;
+                    Delay = dueTime;
                     Armed = dueTime != Timeout.InfiniteTimeSpan; return true;
                 }
             }
@@ -2636,6 +2678,7 @@ public sealed class SessionTests
         public bool SupportsDiagnostics { get; init; } = true;
         public bool SupportsInitialVolume { get; init; } = true;
         public bool SupportsOwnershipGuard { get; init; } = true;
+        public bool SupportsReleaseWait { get; init; } = true;
         private int _latencyBase;
         private long _streamEpoch = 1;
         public object? ReceiverCapabilityResponse { get; init; }
@@ -2663,7 +2706,7 @@ public sealed class SessionTests
             if (command == "diag_summary") DiagnosticIds.Enqueue(requestId);
             return SendAsync(session, command, parameters, cancellation);
         }
-        public void EmitHello() => EmitData(new { @event = "hello", capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture", "diagnostics" }.Where(c => (SupportsOwnershipGuard || c != "receiver_ownership_guard") && (SupportsDiagnostics || c != "diagnostics")).Concat(ReceiverCapabilityResponse is null ? [] : new[] { "receiver_capabilities" }).Concat(SupportsSoundGlow ? ["sound_glow_test", "player_artwork"] : Array.Empty<string>()).Concat(SupportsForcedLatency ? ["forced_latency"] : Array.Empty<string>()).Concat(SupportsAdaptiveLead ? ["adaptive_lead_v2"] : Array.Empty<string>()).Concat(SupportsInitialVolume ? ["initial_volume"] : Array.Empty<string>()).ToArray() });
+        public void EmitHello() => EmitData(new { @event = "hello", capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture", "diagnostics" }.Where(c => (SupportsOwnershipGuard || c != "receiver_ownership_guard") && (SupportsDiagnostics || c != "diagnostics")).Concat(SupportsReleaseWait ? ["receiver_release_wait"] : Array.Empty<string>()).Concat(ReceiverCapabilityResponse is null ? [] : new[] { "receiver_capabilities" }).Concat(SupportsSoundGlow ? ["sound_glow_test", "player_artwork"] : Array.Empty<string>()).Concat(SupportsForcedLatency ? ["forced_latency"] : Array.Empty<string>()).Concat(SupportsAdaptiveLead ? ["adaptive_lead_v2"] : Array.Empty<string>()).Concat(SupportsInitialVolume ? ["initial_volume"] : Array.Empty<string>()).ToArray() });
         public void ConfirmLead(int extra)
         {
             var command = Commands.Last(c => c.Command == "set_lead");

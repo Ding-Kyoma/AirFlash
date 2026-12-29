@@ -986,12 +986,17 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         var transportFaults = new List<string>();
         EngineNotice? retryFault = null;
         var hasStreamed = false;
+        // Only a fresh automatic start (settings rebuild or discovery) may
+        // wait for a recent TEARDOWN. Never grant a wait to a transport retry.
+        var requestReleaseWait = intent == SessionStartIntent.Automatic;
         while (!cancellation.IsCancellationRequested)
         {
             if (EndIfShuttingDown(epoch)) return;
             // A new process must not replace a mute obligation left by cleanup.
             EnsureMuteReady(_settings);
             var attemptIntent = intent;
+            var waitForRelease = requestReleaseWait;
+            requestReleaseWait = false;
             intent = SessionStartIntent.Automatic;
             lock (_sync)
             {
@@ -1051,6 +1056,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     var restoreVolume = EngineHandshake.HasCapability(hello, "initial_volume");
                     if (!EngineHandshake.HasCapability(hello, "receiver_ownership_guard"))
                         throw new EngineFailure(new("ownership_guard_required", "", "ipc", L.Get("Incompatible engine protocol version."), false));
+                    waitForRelease &= EngineHandshake.HasCapability(hello, "receiver_release_wait");
                     if (forceLatency && !EngineHandshake.HasCapability(hello, "forced_latency"))
                         throw new EngineFailure(new("forced_latency_unsupported", "", "setup", L.Get("This audio engine does not support forced latency. Update the engine or turn off forced latency."), false));
                     if (settings.CaptureMode == "application") EngineHandshake.RequireCapabilities(hello, "application_capture");
@@ -1086,6 +1092,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         var startParameters = JsonSerializer.SerializeToNode(new { peers, group_mode = groupMode, group_id = receiver.IsGroup && !receiver.IsSoftwareGroup ? receiver.StereoId : null, source = settings.CaptureMode == "application" ? "application" : "loopback", capture_application_path = settings.CaptureMode == "application" ? settings.CaptureApplicationPath : null, capture_process_id = settings.CaptureMode == "application" ? settings.CaptureApplicationInstance?.ProcessId : null, capture_process_started_at = settings.CaptureMode == "application" ? settings.CaptureApplicationInstance?.StartedAt : null, standby = StandbyParameters(settings, receiver.Id), duration_ms = 0, latency_ms = _adaptiveBase, gain = Gain(receiver), timing = "ptp", capture_endpoint = settings.EffectiveEndpoint, sample_rate = sampleRate, bit_exact = settings.BitExactPassthrough, equalizer = EffectiveEqualizer().WireParameters() })!.AsObject();
                         if (forceLatency) startParameters["force_latency"] = true;
                         startParameters["intent"] = attemptIntent == SessionStartIntent.Manual ? "manual" : "automatic";
+                        if (waitForRelease) startParameters["wait_for_release"] = true;
                         if (adaptiveMode && _confirmedLeadSupported)
                         {
                             startParameters["adaptive_latency"] = true;
@@ -1263,6 +1270,17 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                 try { RemoteCommandReceived?.Invoke(command); }
                                 catch (Exception error) { log?.Invoke($"Remote command {command.Name} failed: {error.Message}"); }
                             }
+                        }
+                        else if (kind == "warning" && item.Text("code") == "automatic_start_probe")
+                        {
+                            // Extend the initial connect deadline once, only if the engine
+                            // actually waits. Never reset the timeout on each probe.
+                            if (waitForRelease && item.Boolean("waiting_for_release") == true)
+                            {
+                                deadline += TimeSpan.FromSeconds(45);
+                                waitForRelease = false;
+                            }
+                            log?.Invoke($"Engine warning: {item}");
                         }
                         else if (kind == "warning" && item.Text("code") == "member_setup_retry" && item.Text("phase") == "info")
                         {

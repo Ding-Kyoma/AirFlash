@@ -34,6 +34,22 @@ session in two read-only `/info` rounds separated by 500 ms. No SETUP or RECORD
 is sent if any member fails the check. The engine advertises
 `receiver_ownership_guard`; the desktop requires it before starting playback.
 
+After TEARDOWN, a receiver can still report an active session. The active
+flag alone cannot identify the sender. When the engine advertises
+`receiver_release_wait`, the desktop sends `wait_for_release: true` on the
+first automatic attempt for discovery (including app relaunch) or a settings
+rebuild. The flag defaults to false and does not carry over to retries,
+standby resumes or capture-source restarts.
+
+If a member initially reports busy, this option allows up to 45 seconds of
+cancellable, read-only polling. The whole group is checked again after
+500 ms, 1 s, 2 s and then every 4 s. Once all members are free, the usual
+500 ms confirmation is still required. A member going from free to busy,
+missing flags, a failed probe or a busy session that outlasts the wait
+still triggers `ownership_unconfirmed`. The desktop logs each
+`automatic_start_probe` and extends the connection deadline once, only
+when the engine reports `waiting_for_release`.
+
 Retry budgets reset only after 60 seconds of fresh evidence from every member:
 successful feedback continues, its failure counter does not increase, feedback
 is not delayed, and each required PTP association remains ready. A missing

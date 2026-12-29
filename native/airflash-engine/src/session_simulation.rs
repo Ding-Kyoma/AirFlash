@@ -178,7 +178,18 @@ fn mock_with_model(
     ap2: bool,
     model: Option<&'static str>,
 ) -> Mock {
-    mock_with_cancel_and_model(ip, buffered, alac, channel, offset, ap2, model, None, true)
+    mock_with_cancel_and_model(
+        ip,
+        buffered,
+        alac,
+        channel,
+        offset,
+        ap2,
+        model,
+        None,
+        true,
+        vec![],
+    )
 }
 fn mock_with_cancel(
     ip: &str,
@@ -199,6 +210,7 @@ fn mock_with_cancel(
         Some("AudioAccessory5,1"),
         cancel_on_stream,
         true,
+        vec![],
     )
 }
 /// A receiver that is only probed with `/info`: the test expects the group to
@@ -214,6 +226,7 @@ fn mock_probe_only(ip: &str, alac: bool, channel: Channel, offset: i32, ap2: boo
         Some("AudioAccessory5,1"),
         None,
         false,
+        vec![],
     )
 }
 /// `pair` = false models a receiver that is only probed: the session must be
@@ -230,6 +243,7 @@ fn mock_with_cancel_and_model(
     model: Option<&'static str>,
     cancel_on_stream: Option<Cancellation>,
     pair: bool,
+    preflight: Vec<u64>,
 ) -> Mock {
     let control = TcpListener::bind((ip, 0)).unwrap();
     let event = TcpListener::bind((ip, 0)).unwrap();
@@ -283,6 +297,19 @@ fn mock_with_cancel_and_model(
         stop.clone(),
     );
     let worker = thread::spawn(move || {
+        for flags in preflight {
+            let (socket, _) = control.accept().unwrap();
+            let mut probe = Connection::from_stream(socket, Cancellation::default()).unwrap();
+            let request = probe.read().unwrap();
+            assert!(request.first.starts_with("GET /info"));
+            let mut info = plist::Dictionary::new();
+            info.insert("statusFlags".into(), flags.into());
+            respond(&mut probe, &request, &plist_bytes(&info.into()));
+            assert!(
+                probe.read().is_err(),
+                "a preflight connection must be read-only"
+            );
+        }
         let (socket, _) = control.accept().unwrap();
         let mut c = Connection::from_stream(socket, Cancellation::default()).unwrap();
         let mut formats = plist::Dictionary::new();
@@ -522,6 +549,91 @@ fn mock_with_cancel_and_model(
         worker,
     }
 }
+fn automatic_native_pair_after_release(busy_rounds: usize) {
+    let master_event = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = |rounds| {
+        let (ip, event, general) = crate::test_net::ptp_receiver_sockets();
+        let mut flags = vec![crate::preemption::RECEIVER_SESSION_ACTIVE; rounds];
+        flags.resize(busy_rounds + 2, 0);
+        let mut member = mock_with_cancel_and_model(
+            &ip.to_string(),
+            false,
+            false,
+            Channel::Stereo,
+            0,
+            true,
+            Some("AudioAccessory11,1"),
+            None,
+            true,
+            flags,
+        );
+        member.peer.profile.timing = Timing::Ptp;
+        let timer = ptp_receiver(
+            event,
+            general,
+            master_event.local_addr().unwrap(),
+            member.stop.clone(),
+        );
+        (member, timer)
+    };
+    let (left, left_ptp) = receiver(busy_rounds - 1);
+    let (right, right_ptp) = receiver(busy_rounds);
+    let clock = crate::clock::Clock::new();
+    let timer = crate::clock::PtpMaster::from_sockets(
+        vec![left.peer.host, right.peer.host],
+        vec![],
+        clock.clone(),
+        master_event,
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+    )
+    .unwrap();
+    let path = quiet_wav();
+    let mut options: ProbeOptions = serde_json::from_value(serde_json::json!({
+        "peers":[], "intent":"automatic", "wait_for_release":true, "group_mode":"native_stereo",
+        "source":"wav", "duration_ms":200, "gain":0.05, "latency_ms":200, "wav_path":path
+    }))
+    .unwrap();
+    options.peers = vec![left.peer.clone(), right.peer.clone()];
+    let events = Mutex::new(Vec::new());
+    let outcome = run_session(
+        options,
+        Cancellation::default(),
+        Arc::new(AtomicU32::new(0.05f32.to_bits())),
+        crate::volume::Control::default(),
+        crate::equalizer::Control::new(crate::equalizer::Settings::default(), 44100).unwrap(),
+        |event| events.lock().unwrap().push(event),
+        (clock, Some(timer)),
+    );
+    std::fs::remove_file(path).unwrap();
+    left.stop.store(true, Ordering::Relaxed);
+    right.stop.store(true, Ordering::Relaxed);
+    left_ptp.join().unwrap();
+    right_ptp.join().unwrap();
+    outcome.unwrap();
+    for member in [left, right] {
+        member.worker.join().unwrap();
+        assert!(!member.packets.lock().unwrap().is_empty());
+    }
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"] == "streaming")
+    );
+}
+
+#[test]
+fn automatic_settings_rebuild_waits_for_the_last_stereo_member() {
+    automatic_native_pair_after_release(1);
+}
+
+#[test]
+fn automatic_relaunch_waits_for_the_previous_session() {
+    // With the production backoff the first all-free round is at ~31.5 s.
+    automatic_native_pair_after_release(10);
+}
+
 #[test]
 fn cancelling_second_member_stream_setup_tears_down_both_without_sending_audio() {
     let cancel = Cancellation::default();

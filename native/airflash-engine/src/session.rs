@@ -62,6 +62,9 @@ pub struct ProbeOptions {
     pub peers: Vec<Peer>,
     #[serde(default)]
     pub intent: StartIntent,
+    /// Only the first automatic start may wait for a prior session to drain.
+    #[serde(default)]
+    pub wait_for_release: bool,
     #[serde(default)]
     pub wav_path: PathBuf,
     #[serde(default = "default_source")]
@@ -123,6 +126,11 @@ fn default_timing() -> String {
     "ptp".into()
 }
 impl ProbeOptions {
+    fn mark_automatic_resume(&mut self) {
+        self.intent = StartIntent::Automatic;
+        self.wait_for_release = false;
+    }
+
     fn validate_forced_latency(&self) -> Result<()> {
         ensure!(
             self.adaptive_initial_latency_ms.is_none_or(|ms| ms <= 2000),
@@ -1781,7 +1789,7 @@ fn run_live(
                 };
                 if current != reason {
                     emit(json!({"event":"standby","reason":current}));
-                    options.intent = StartIntent::Automatic;
+                    options.mark_automatic_resume();
                     reason = current;
                 }
                 if Instant::now() >= next_metrics {
@@ -1846,13 +1854,13 @@ fn run_live(
                 // The next attempt is a reconnect after the receiver was taken
                 // over: the engine-side timeline restarts with the new session.
                 reset_before = Some(TimelineResetReason::SessionRestart);
-                options.intent = StartIntent::Automatic;
+                options.mark_automatic_resume();
                 continue;
             }
         };
         // Every subsequent attempt is automatic, including a capture-source
         // restart and waking after we released the receiver for silence.
-        options.intent = StartIntent::Automatic;
+        options.mark_automatic_resume();
         match ended {
             StreamEnd::Finished => break,
             StreamEnd::SourceEnded => {
@@ -1899,14 +1907,23 @@ fn ownership_unconfirmed(host: impl ToString) -> Fault {
     )
 }
 
+const RELEASE_WAIT: Duration = Duration::from_secs(45);
+
 /// Read-only preflight shared by transport retries and native standby resumes.
 /// No authentication, SETUP or RECORD may precede both complete free rounds.
 fn require_free_receivers(
     peers: &[Peer],
     cancel: &Cancellation,
+    release_wait: Duration,
     emit: &impl Fn(Json),
 ) -> Result<()> {
-    for round in 0..2 {
+    let deadline = Instant::now() + release_wait;
+    let mut backoff = Duration::from_millis(500);
+    let mut seen_free = vec![false; peers.len()];
+    let mut confirming = false;
+    let mut round = 0;
+    loop {
+        round += 1;
         cancel.check()?;
         let reports = thread::scope(|scope| {
             let jobs: Vec<_> = peers
@@ -1930,33 +1947,62 @@ fn require_free_receivers(
                 .collect::<Vec<_>>()
         });
         cancel.check()?;
+        // The active bit can't identify the sender. Only wait for an initially
+        // busy member. Free -> busy may be a new controller, even if another
+        // member has yet to release its session.
+        let mut busy = None;
         let mut blocked = None;
+        for ((peer, report), was_free) in peers.iter().zip(&reports).zip(&mut seen_free) {
+            match report.as_ref().map(|r| r.outcome) {
+                Ok(preemption::ProbeOutcome::Free) => *was_free = true,
+                Ok(preemption::ProbeOutcome::BusyElsewhere)
+                    if !*was_free && Instant::now() < deadline =>
+                {
+                    busy.get_or_insert(peer.host);
+                }
+                _ => {
+                    blocked.get_or_insert(peer.host);
+                }
+            }
+        }
+        let allowed = confirming && blocked.is_none() && busy.is_none();
         for (peer, report) in peers.iter().zip(reports) {
             let free = report
                 .as_ref()
                 .is_ok_and(|r| r.outcome == preemption::ProbeOutcome::Free);
             emit(
                 json!({"event":"warning","channel":"preemption","code":"automatic_start_probe",
-                "host":peer.host,"round":round + 1,"status_flags":report.as_ref().ok().and_then(|r| r.status_flags),
-                "automatic_recovery_allowed":free && round == 1,"recovered":free,
+                "host":peer.host,"round":round,"status_flags":report.as_ref().ok().and_then(|r| r.status_flags),
+                "waiting_for_release":busy.is_some() && blocked.is_none(),
+                "automatic_recovery_allowed":allowed,"recovered":free,
                 "message":match &report { Ok(r) => format!("Automatic start ownership check: {}", r.outcome.name()), Err(e) => format!("Automatic start ownership check failed: {e:#}") }}),
             );
-            if !free {
-                blocked.get_or_insert(peer.host);
-            }
         }
         if let Some(host) = blocked {
             return Err(ownership_unconfirmed(host).into());
         }
-        if round == 0 {
-            let until = Instant::now() + preemption::CONFIRM_DELAY;
-            while Instant::now() < until {
-                cancel.check()?;
-                thread::sleep(Duration::from_millis(10));
-            }
+        if allowed {
+            return Ok(());
+        }
+        let until = if busy.is_some() {
+            let until = deadline.min(Instant::now() + backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(4));
+            until
+        } else {
+            confirming = true;
+            Instant::now() + preemption::CONFIRM_DELAY
+        };
+        while Instant::now() < until {
+            cancel.check()?;
+            thread::sleep(Duration::from_millis(10));
+        }
+        cancel.check()?;
+        if let Some(host) = busy
+            && Instant::now() >= deadline
+        {
+            return Err(ownership_unconfirmed(host).into());
         }
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2009,7 +2055,12 @@ fn run_stream(
     // that one decision exists.
     let mut probes = Vec::new();
     if options.intent == StartIntent::Automatic {
-        require_free_receivers(&options.peers, cancel, emit)?;
+        let wait = if options.wait_for_release {
+            RELEASE_WAIT
+        } else {
+            Duration::ZERO
+        };
+        require_free_receivers(&options.peers, cancel, wait, emit)?;
     }
     let single = options.peers.len() == 1 && matches!(options.group_mode.as_str(), "" | "single");
     for peer in &options.peers {
@@ -5074,6 +5125,96 @@ mod tests {
         drop(member);
         server.join().unwrap();
     }
+    fn probe_peer(addr: SocketAddr) -> Peer {
+        Peer {
+            receiver_id: String::new(),
+            group_id: None,
+            host: addr.ip(),
+            port: addr.port(),
+            codecs: vec![],
+            profile: Default::default(),
+            volume: None,
+        }
+    }
+
+    #[test]
+    fn release_wait_blocks_persistent_busy_missing_flags_and_probe_errors() {
+        let active = Some(preemption::RECEIVER_SESSION_ACTIVE);
+        for (flags, budget, waiting) in [
+            (active, Duration::ZERO, false),
+            (active, Duration::from_millis(250), true),
+            (None, RELEASE_WAIT, false),
+        ] {
+            let (addr, server) = status_probe_server(flags);
+            let err = require_free_receivers(
+                &[probe_peer(addr)],
+                &Cancellation::default(),
+                budget,
+                &|event| {
+                    assert_eq!(event["waiting_for_release"], waiting);
+                    assert_eq!(event["automatic_recovery_allowed"], false);
+                },
+            )
+            .unwrap_err();
+            let fault = err.downcast::<Fault>().unwrap();
+            assert_eq!(fault.code, "ownership_unconfirmed");
+            assert!(!fault.retryable);
+            server.join().unwrap();
+        }
+        // The first probe is busy and the listener closes before the retry.
+        let (addr, server) = status_probe_server(active);
+        let fault = require_free_receivers(
+            &[probe_peer(addr)],
+            &Cancellation::default(),
+            RELEASE_WAIT,
+            &|_| {},
+        )
+        .unwrap_err()
+        .downcast::<Fault>()
+        .unwrap();
+        assert_eq!(fault.code, "ownership_unconfirmed");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn release_wait_never_ignores_a_new_session_on_an_already_free_member() {
+        let active = Some(preemption::RECEIVER_SESSION_ACTIVE);
+        let (left, left_server) = status_probe_server_seq(vec![Some(0), active]);
+        let (right, right_server) = status_probe_server_seq(vec![active, active]);
+        let err = require_free_receivers(
+            &[probe_peer(left), probe_peer(right)],
+            &Cancellation::default(),
+            RELEASE_WAIT,
+            &|event| {
+                assert_eq!(event["waiting_for_release"], event["round"] == 1);
+                assert_eq!(event["automatic_recovery_allowed"], false);
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast::<Fault>().unwrap().code,
+            "ownership_unconfirmed"
+        );
+        left_server.join().unwrap();
+        right_server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelling_release_wait_does_not_latch_an_ownership_fault() {
+        let (addr, server) = status_probe_server(Some(preemption::RECEIVER_SESSION_ACTIVE));
+        let cancel = Cancellation::default();
+        let err = require_free_receivers(&[probe_peer(addr)], &cancel, RELEASE_WAIT, &|event| {
+            assert_eq!(event["waiting_for_release"], true);
+            cancel.cancel();
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<WireError>(),
+            Some(WireError::Cancelled)
+        ));
+        server.join().unwrap();
+    }
+
     #[test]
     fn automatic_start_requires_two_free_rounds_for_every_receiver() {
         for blocked in [None, Some(0), Some(preemption::RECEIVER_SESSION_ACTIVE)] {
@@ -5084,19 +5225,9 @@ mod tests {
                 vec![Some(0), blocked]
             };
             let (right_addr, right_server) = status_probe_server_seq(right_responses);
-            let peers: Vec<Peer> = [left_addr, right_addr]
-                .into_iter()
-                .map(|addr| Peer {
-                    receiver_id: String::new(),
-                    group_id: None,
-                    host: addr.ip(),
-                    port: addr.port(),
-                    codecs: vec![],
-                    profile: Default::default(),
-                    volume: None,
-                })
-                .collect();
-            let result = require_free_receivers(&peers, &Cancellation::default(), &|_| {});
+            let peers = [probe_peer(left_addr), probe_peer(right_addr)];
+            let result =
+                require_free_receivers(&peers, &Cancellation::default(), Duration::ZERO, &|_| {});
             if blocked == Some(0) {
                 assert!(result.is_ok());
             } else {
@@ -7138,6 +7269,16 @@ mod tests {
         assert!(!fault.retryable);
     }
     #[test]
+    fn release_wait_is_opt_in_and_never_carried_over_to_a_resume() {
+        let mut options = summary_options("", "single", 0);
+        assert!(!options.wait_for_release);
+        options.wait_for_release = true;
+        options.mark_automatic_resume();
+        assert_eq!(options.intent, StartIntent::Automatic);
+        assert!(!options.wait_for_release);
+    }
+
+    #[test]
     fn unsafe_probe_rejected() {
         let mut parameters =
             json!({"peers":[{"host":"127.0.0.1"}],"duration_ms":0,"latency_ms":120,"gain":0.1});
@@ -7158,6 +7299,7 @@ mod tests {
         assert!(serde_json::from_value::<ProbeOptions>(parameters).is_err());
         let mut o = ProbeOptions {
             intent: StartIntent::Manual,
+            wait_for_release: false,
             sound_glow: crate::sound_glow::Control::default(),
             peers: vec![Peer {
                 receiver_id: String::new(),
