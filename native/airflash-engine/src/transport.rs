@@ -1738,6 +1738,44 @@ mod repair_tests {
     }
 
     #[test]
+    fn gap_service_honors_media_deadline_and_rechecks_retimed_backup() {
+        let local = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = local();
+        let control = local();
+        let target = control.local_addr().unwrap();
+        let mut media = MediaTransport::new(
+            Packetizer::new([0; 32], 8, 0, 1),
+            local(),
+            control,
+            peer.local_addr().unwrap(),
+        )
+        .unwrap();
+        media.configure_latency(Duration::from_secs(1), false);
+        let original = media.packetizer.packet(&[0; PCM_BYTES], false).unwrap();
+        peer.send_to(&[0x80, 0xd5, 0, 1, 0, 8, 0, 1], target)
+            .unwrap();
+        media.service_in_gap(Instant::now() + MEDIA_GUARD);
+        assert_eq!(media.metrics.retransmit_requests, 0);
+        let end = Instant::now() + Duration::from_secs(1);
+        while media.metrics.retransmits_sent == 0 {
+            assert!(Instant::now() < end);
+            media.service_in_gap(Instant::now() + RETRANSMIT_BUDGET);
+        }
+        let mut buf = [0; 2048];
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let n = peer.recv(&mut buf).unwrap();
+        assert_eq!(&buf[4..n], original);
+        assert_eq!(media.repairs.backups.len(), 1);
+        media.repairs.backups.front_mut().unwrap().0 = Instant::now();
+        media.packetizer.shift_playout(-1_000_000, Duration::ZERO);
+        media.service_retransmits();
+        assert!(media.repairs.backups.is_empty());
+        assert_eq!(media.metrics.retransmit_backups, 0);
+        assert_eq!(media.metrics.retransmit_expired, 0);
+        assert_eq!(media.packetizer.seq, 9);
+    }
+
+    #[test]
     fn backup_guard_rate_limit_and_retry_precedence() {
         let addr = "127.0.0.1:1234".parse().unwrap();
         let now = Instant::now();
