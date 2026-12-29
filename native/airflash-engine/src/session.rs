@@ -2666,7 +2666,16 @@ fn send_packets(
             let (rtx_total, sent_total) = rtp_totals(members);
             rtp_evidence.sample(now, rtx_total, telemetry.underruns_active, sent_total);
             if now < deadline {
-                thread::sleep((deadline - now).min(Duration::from_millis(2)));
+                // Use the existing wake-ups to drain NACKs between audio packets.
+                // One shared cutoff keeps a busy group from delaying the next frame.
+                let cutoff = deadline.min(now + Duration::from_micros(1500));
+                for member in members.iter_mut() {
+                    member.media.service_in_gap(cutoff);
+                }
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    thread::sleep(wait.min(Duration::from_millis(2)));
+                }
                 continue;
             }
             let late = now.saturating_duration_since(deadline);
