@@ -46,6 +46,8 @@ internal static class Program
             AppPaths.Log($"Startup stage={stage} version={AppPaths.DisplayVersion} os={Environment.OSVersion.Version} architecture={RuntimeInformation.ProcessArchitecture}");
             if (!WindowsCapabilities.Current.Supported) throw new PlatformNotSupportedException(WindowsCompatibility.Requirement);
             stage = "wpf-resources";
+            // Avoid triggering game overlays such as GamePP when WPF presents hardware-rendered frames.
+            System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
             var app = new App();
             app.InitializeComponent();
             AppPaths.Log($"Startup stage={stage} ready");

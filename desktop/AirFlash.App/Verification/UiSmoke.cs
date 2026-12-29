@@ -26,6 +26,8 @@ internal static class UiSmoke
         var directory = Path.GetDirectoryName(report)!; Directory.CreateDirectory(directory);
         AppPaths.DataDirectory = Path.Combine(directory, "isolated-data");
         var checks = new List<string>();
+        Check(RenderOptions.ProcessRenderMode == System.Windows.Interop.RenderMode.SoftwareOnly,
+            "WPF uses software rendering before the first window is created", checks);
         Check(!Program.NeedsDiagnosticIsolation([]) && !Program.NeedsDiagnosticIsolation(["--startup"]),
             "ordinary startup arguments preserve the application's normal data directory", checks);
         Check(!Program.NeedsDiagnosticIsolation(["--other-check"])
