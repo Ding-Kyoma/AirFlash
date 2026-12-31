@@ -7,6 +7,7 @@ using AirFlash.App.Ui;
 using AirFlash.App.ViewModels;
 using AirFlash.App.Services;
 using AirFlash.Core;
+using NAudio.CoreAudioApi;
 
 namespace AirFlash.App.Verification;
 
@@ -25,8 +26,77 @@ internal static class UiMuteRecovery
         await JournalFailuresAsync(checks, Path.Combine(root, "journal-failures"));
         await MutatingFailureAsync(checks, Path.Combine(root, "setter-failure"));
         await DisposeFailureAsync(checks, Path.Combine(root, "dispose-failure"));
+        await VerifyPropertyChangesAsync(checks, root);
         foreach (var restore in new[] { false, true })
             await ReviewWindowAsync(checks, Path.Combine(root, restore ? "restore" : "keep"), restore);
+    }
+
+    internal static async Task VerifyPropertyChangesAsync(List<string> checks, string directory)
+    {
+        var backend = new Backend(false);
+        var journal = new Journal(Path.Combine(directory, "properties", Guid.NewGuid().ToString("N")));
+        using (var interrupted = new MuteRecoveryCoordinator(backend, journal))
+        { interrupted.Initialize(); interrupted.Mute(null); }
+
+        var scans = 0; var defaults = 0;
+        var audio = new AudioService(backend, journal,
+            () => { Interlocked.Increment(ref scans); return [new(Backend.EndpointId, "Speakers")]; },
+            () => { Interlocked.Increment(ref defaults); return Backend.EndpointId; });
+        var store = new UiSmoke.MemoryStore();
+        var settings = store.Load(); settings.MuteWhileStreaming = true; store.Save(settings);
+        await using var app = new AppViewModel(store, new UiSmoke.MockDiscovery { Items = [] },
+            new UiSmoke.MockAutostart(), audio, new UiSmoke.MockFactory(), Application.Current.Dispatcher);
+        app.Start(); await app.Startup;
+        var initialDefaults = defaults;
+        var format = new PropertyKey(new Guid("f19f064d-082c-4e27-bc73-6882a1bb8e4c"), 0);
+        void Notify() => audio.OnPropertyValueChanged(Backend.EndpointId, format);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        async Task Until(Func<bool> condition)
+        { while (!condition()) await Task.Delay(20, timeout.Token); }
+
+        Check(!app.MuteReady && backend.Bit, "interrupted mute starts pending", checks);
+        backend.ChangeExternally(false);
+        // Do not let a trailing-edge debounce pass by waiting for a quiet period.
+        while (!app.MuteReady) { Notify(); await Task.Delay(30, timeout.Token); }
+        Check(!backend.Bit && backend.Setters == 1 && audio.Recovery.Entries.Count == 0,
+            "continuous property notifications settle an externally restored bit without writing", checks);
+
+        await audio.MuteAsync(null);
+        var reads = journal.Reads; var revision = audio.Recovery.Revision;
+        await Task.Run(() => Parallel.For(0, 1000, _ => Notify()));
+        await Task.Delay(450);
+        Check(backend.Bit && audio.Recovery.Revision == revision && journal.Reads == reads,
+            "concurrent property burst leaves healthy live ownership and journal untouched", checks);
+
+        // A format notification can arrive before a slow restore publishes its failure.
+        using var gate = new ManualResetEventSlim();
+        backend.OpenGate = gate; backend.FailNextSet = true;
+        var restore = audio.RestoreAsync();
+        try
+        {
+            await backend.OpenEntered.Task.WaitAsync(timeout.Token);
+            Notify(); await Task.Delay(350);
+        }
+        finally { gate.Set(); }
+        await ExpectFailure(restore);
+        await Until(() => app.MuteReady && !backend.Bit);
+        Check(audio.Recovery.Entries.Count == 0, "notification during failed restore retries after the MTA settles", checks);
+
+        await audio.MuteAsync(null);
+        backend.FailNextSet = true; await ExpectFailure(audio.RestoreAsync());
+        var attempts = backend.Setters;
+        backend.FailNextSet = true; Notify();
+        await Until(() => backend.Setters > attempts && audio.Recovery.Entries.SingleOrDefault()?.CurrentMute == true);
+        Check(!app.MuteReady && backend.Bit, "failed property retry keeps the live obligation pending", checks);
+        Notify();
+        await Until(() => app.MuteReady && !backend.Bit);
+        Check(backend.Setters == attempts + 2 && scans == 0 && defaults == initialDefaults,
+            "later format change restores and unlocks without catalog or default-device reads", checks);
+
+        audio.OnPropertyValueChanged(Backend.EndpointId, new PropertyKey(new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), 14));
+        await Until(() => app.Endpoints.Items is not null && defaults > initialDefaults);
+        await app.Endpoints.DrainAsync();
+        Check(scans == 1, "friendly-name changes still refresh the endpoint catalog", checks);
     }
 
     private static async Task ReadOnlyAsync(List<string> checks, string directory)
@@ -239,7 +309,7 @@ internal static class UiMuteRecovery
         public readonly TaskCompletionSource OpenEntered = Signal();
         public ManualResetEventSlim? OpenGate;
         public AudioEndpointKind Kind = AudioEndpointKind.Playback;
-        public bool ThrowAfterNextSet, RejectMuteAccess; public int Opens, Getters, Setters;
+        public bool FailNextSet, ThrowAfterNextSet, RejectMuteAccess; public int Opens, Getters, Setters;
         public bool Bit { get { lock (_gate) return _bit; } }
         public void ChangeExternally(bool value) { lock (_gate) _bit = value; }
         public void Track() => Calls.Enqueue((Environment.CurrentManagedThreadId, Thread.CurrentThread.GetApartmentState()));
@@ -266,6 +336,7 @@ internal static class UiMuteRecovery
                 set
                 {
                     backend.Track(); Interlocked.Increment(ref backend.Setters);
+                    if (backend.FailNextSet) { backend.FailNextSet = false; throw new IOException("Synthetic transient mute failure."); }
                     if (backend.RejectMuteAccess) throw new IOException("Recording mute setter must not be used.");
                     backend.ChangeExternally(value);
                     if (backend.ThrowAfterNextSet) { backend.ThrowAfterNextSet = false; throw new IOException("Synthetic setter changed state before failure."); }
