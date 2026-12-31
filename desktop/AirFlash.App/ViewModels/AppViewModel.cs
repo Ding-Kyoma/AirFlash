@@ -11,6 +11,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private readonly IAutostart _autostart;
     private readonly IAudioService _audio;
     private readonly IMuteRecoveryService? _recovery;
+    private int _propertyPending;
+    private Task _propertyRetry = Task.CompletedTask;
     private string? _recoveryError;
     private readonly Dispatcher _dispatcher;
     private readonly EngineInitialization? _engine;
@@ -218,13 +220,14 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         Applications = applications ?? new ApplicationCatalog(factory);
         _recovery = audio as IMuteRecoveryService;
         if (_recovery is not null) _recovery.RecoveryChanged += RecoveryChanged;
+        if (audio is AudioService windowsAudio) windowsAudio.NonNamePropertyChanged += OnNonNamePropertyChanged;
         ReviewMuteRecoveryCommand = new(async () =>
         {
             await RefreshMuteRecoveryAsync();
             if (!_closing && HasMuteRecovery) MuteRecoveryRequested?.Invoke();
         }, RecoveryFailed, () => !_closing && HasMuteRecovery);
         Endpoints = new(audio, dispatcher);
-        Endpoints.DevicesChanged += OnEndpointsChangedAsync;
+        Endpoints.DevicesChanged += () => OnEndpointsChangedAsync(recoveryOnly: false);
         Endpoints.Failed += ShowError;
         _settings = store.Load();
         _discovery.SetInterface(_settings.DiscoveryInterfaceId);
@@ -396,7 +399,32 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception error) { ShowError(error); }
     }
-    private async Task OnEndpointsChangedAsync()
+    private void OnNonNamePropertyChanged()
+    {
+        // Windows can notify concurrently. Post once per batch, even during a long burst.
+        if (Interlocked.Exchange(ref _propertyPending, 1) != 0) return;
+        _dispatcher.BeginInvoke(() =>
+        {
+            if (!_closing && _propertyRetry.IsCompleted) _propertyRetry = RetryRecoveryOnPropertiesAsync();
+        }, DispatcherPriority.Background);
+    }
+    private async Task RetryRecoveryOnPropertiesAsync()
+    {
+        if (_audio is not AudioService audio) return;
+        while (!_closing && Volatile.Read(ref _propertyPending) != 0)
+        {
+            // A fixed window cannot be postponed by continuous notifications.
+            await Task.Delay(200);
+            Interlocked.Exchange(ref _propertyPending, 0);
+            if (_closing || _resetting) continue;
+            try
+            {
+                if (await audio.NeedsRecoveryAsync()) await OnEndpointsChangedAsync(recoveryOnly: true);
+            }
+            catch (Exception error) { RecoveryFailed(error); }
+        }
+    }
+    private async Task OnEndpointsChangedAsync(bool recoveryOnly)
     {
         if (_closing || _resetting) return;
         var intent = _playIntent;
@@ -404,10 +432,14 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         try
         {
             if (_closing || _resetting) return;
-            var next = await _audio.GetDefaultEndpointIdAsync();
-            if (_closing || _resetting) return;
-            if (!IsStopping && intent == _playIntent && _settings.CaptureMode == "loopback" && next != _defaultEndpoint && _snapshot.IsActive && _snapshot.State != PlaybackState.Pairing && _snapshot.Receiver is { } receiver) await Session.StartAsync(receiver, _settings.Clone());
-            _defaultEndpoint = next;
+            if (recoveryOnly && !HasMuteRecovery) return;
+            if (!recoveryOnly)
+            {
+                var next = await _audio.GetDefaultEndpointIdAsync();
+                if (_closing || _resetting) return;
+                if (!IsStopping && intent == _playIntent && _settings.CaptureMode == "loopback" && next != _defaultEndpoint && _snapshot.IsActive && _snapshot.State != PlaybackState.Pairing && _snapshot.Receiver is { } receiver) await Session.StartAsync(receiver, _settings.Clone());
+                _defaultEndpoint = next;
+            }
             if (!_snapshot.IsActive) await _audio.RestoreAsync();
         }
         catch (Exception error) { ShowError(error); }
@@ -1045,11 +1077,13 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (_systemVolume is not null) _systemVolume.SystemVolumeChanged -= OnSystemVolumeChanged;
         Updates.Dispose(); _discovery.Dispose();
         if (_recovery is not null) _recovery.RecoveryChanged -= RecoveryChanged;
+        if (_audio is AudioService windowsAudio) windowsAudio.NonNamePropertyChanged -= OnNonNamePropertyChanged;
         _nowPlayingStop.Cancel();
         await _nowPlayingWork;
         _nowPlayingStop.Dispose();
         if (_engine is not null) _engine.Changed -= EngineChanged;
         await _startup;
+        await _propertyRetry;
         Endpoints.Dispose();
         try { await Endpoints.DrainAsync(); } catch (Exception error) { AppPaths.Log(error.ToString()); }
         await _settingsGate.WaitAsync(); _settingsGate.Release();

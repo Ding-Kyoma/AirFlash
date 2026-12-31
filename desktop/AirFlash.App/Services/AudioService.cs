@@ -18,6 +18,7 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, ISystemV
     private MMDevice? _volumeDevice;
     private bool _disposed;
     public event Action? EndpointsChanged;
+    internal event Action? NonNamePropertyChanged;
     public event Action<int>? SystemVolumeChanged;
     public event Action? RecoveryChanged;
     public MuteRecoverySnapshot Recovery => Volatile.Read(ref _snapshot);
@@ -89,7 +90,7 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, ISystemV
         using var enumerator = new MMDeviceEnumerator();
         var endpoints = new List<AudioEndpoint>();
         foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.All, DeviceState.Active))
-            using (device) endpoints.Add(new(device.ID, device.FriendlyName, device.DataFlow == DataFlow.Capture ? AudioEndpointKind.Recording : AudioEndpointKind.Playback));
+            using (device) endpoints.Add(new(device.ID, EndpointNames.Read(device.ID) ?? device.FriendlyName, device.DataFlow == DataFlow.Capture ? AudioEndpointKind.Recording : AudioEndpointKind.Playback));
         return endpoints;
     }
     private static string? DefaultEndpoint()
@@ -105,6 +106,10 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, ISystemV
         return true;
     });
     public Task InitializeRecoveryAsync() => RecoveryOperation(_recovery.Initialize);
+    // Queue behind any in-flight restore. Its failure may not be published yet
+    // when the driver reports a property change. No COM or journal access here.
+    internal Task<bool> NeedsRecoveryAsync() => RunAsync(() =>
+        Recovery.Status is not (MuteRecoveryStatus.Ready or MuteRecoveryStatus.NotInitialized));
     public Task RefreshRecoveryAsync() => RecoveryOperation(_recovery.Refresh);
     public Task ResolveRecoveryAsync(long revision, Guid owner, long generation, string endpointId, MuteRecoveryChoice choice)
         => RecoveryOperation(() => _recovery.Resolve(revision, owner, generation, endpointId, choice));
@@ -172,7 +177,11 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, ISystemV
     public void OnDeviceStateChanged(string deviceId, DeviceState newState) => EndpointsChanged?.Invoke();
     public void OnDeviceAdded(string deviceId) => EndpointsChanged?.Invoke();
     public void OnDeviceRemoved(string deviceId) => EndpointsChanged?.Invoke();
-    public void OnPropertyValueChanged(string deviceId, PropertyKey key) => EndpointsChanged?.Invoke();
+    public void OnPropertyValueChanged(string deviceId, PropertyKey key)
+    {
+        if (EndpointNames.IsNameProperty(key)) EndpointsChanged?.Invoke();
+        else NonNamePropertyChanged?.Invoke();
+    }
     public async ValueTask DisposeAsync()
     {
         Task cleanup;

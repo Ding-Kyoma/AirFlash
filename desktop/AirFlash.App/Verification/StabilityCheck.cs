@@ -24,6 +24,7 @@ internal static class StabilityCheck
             await VerifyDelayedDiscoveryAsync(false, checks);
             await VerifyDelayedDiscoveryAsync(true, checks);
             await VerifyRememberedVolumeAsync(checks);
+            await UiMuteRecovery.VerifyPropertyChangesAsync(checks, AppPaths.DataDirectory);
             App.WriteOutput(args, new { ok = true, checks, note = "Simulated discovery, audio, startup and engine; no real speaker access." });
             return 0;
         }
