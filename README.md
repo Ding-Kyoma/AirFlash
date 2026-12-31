@@ -239,6 +239,17 @@ are intentionally limited to the repository's low-volume, five-second procedure.
 See [Discovery stability](docs/DISCOVERY-STABILITY.md) for the isolated playback
 retention regression check and repair validation notes.
 
+### Wi-Fi playback
+
+On Windows, live playback requests [WLAN media streaming mode](https://learn.microsoft.com/windows/win32/api/wlanapi/ne-wlanapi-wlan_intf_opcode)
+on connected wireless interfaces used by the current receiver routes. The
+request is best-effort and held only for the live media transport attempt
+(including negotiation); it is released on disconnect, transport failure,
+standby, or process exit. A new attempt re-evaluates the routes. Wired playback,
+discovery, pairing, and finite diagnostic probes do not request this mode.
+No adapter settings are persisted, and other clients' requests are preserved.
+Whether this improves latency depends on the Wi-Fi driver and network.
+
 ## Contributing
 
 Keep protocol behavior, pairing boundaries, and measurement limits explicit in
