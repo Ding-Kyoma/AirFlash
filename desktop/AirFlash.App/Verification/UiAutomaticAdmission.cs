@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Threading;
 using AirFlash.App.ViewModels;
+using AirFlash.App.Services;
 using AirFlash.Core;
 using static AirFlash.App.Verification.UiSmoke;
 
@@ -17,6 +18,7 @@ internal static class UiAutomaticAdmission
         await VerifyQuitAsync(switching: false, checks);
         await VerifyQuitAsync(switching: false, checks, queued: true);
         await VerifyQuitAsync(switching: true, checks);
+        await VerifyLocalControlAsync(checks);
     }
 
     private static async Task VerifyQuitAsync(bool switching, List<string> checks, bool queued = false)
@@ -206,6 +208,52 @@ internal static class UiAutomaticAdmission
             change != "duplicate" && engine.Commands.Any(c => c.Text("command") == "start"))
             throw new InvalidOperationException($"Automatic admission after {change}: {snapshot.State}, saved receiver {store.Saved.LastReceiverId}.");
         checks.Add($"Delayed automatic admission after {change} preserves the requested session and saved settings");
+    }
+
+    private static async Task VerifyLocalControlAsync(List<string> checks)
+    {
+        var dispatcher = Application.Current.Dispatcher;
+        var store = new MemoryStore();
+        var settings = store.Load();
+        settings.AutoConnectOnDiscover = true;
+        settings.LastReceiverId = "last";
+        store.Save(settings);
+        var receiver = new Receiver("last", "Last", "192.0.2.1");
+        var discovery = new MockDiscovery { Items = [receiver] };
+        var engine = new MockFactory();
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), engine, dispatcher);
+        var limit = TimeSpan.FromSeconds(8);
+        // Inhibit background discovery-triggered connect until the explicit CLI request.
+        await app.StopAsync();
+        var catalog = Signal();
+        app.CatalogChanged += () => catalog.TrySetResult();
+        discovery.Publish();
+        await catalog.Task.WaitAsync(limit);
+        await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+        var pipeName = "AirFlash.Test.LocalControl." + Guid.NewGuid().ToString("N");
+        await using var control = new LocalControl(pipeName, (command, cancellation) =>
+            dispatcher.InvokeAsync(() => app.ControlAsync(command),
+                DispatcherPriority.Normal, cancellation).Task.Unwrap(), _ => { });
+        Task<LocalControlReply> Send(LocalControlCommand command) => LocalControl.SendAsync(pipeName, command).WaitAsync(limit);
+        if ((await Send(LocalControlCommand.Status)).Active != false || engine.CreatedCount != 0)
+            throw new InvalidOperationException("Reading status must not start playback.");
+        if ((await Send(LocalControlCommand.Connect)).Result != "accepted")
+            throw new InvalidOperationException("Explicit connect did not admit the saved auto-connect receiver.");
+        var active = await Send(LocalControlCommand.Status);
+        if (active.Active != true || active.ReceiverId != receiver.Id || engine.CreatedCount != 1)
+            throw new InvalidOperationException("Control status did not reflect the admitted session.");
+        if ((await Send(LocalControlCommand.Connect)).Result != "already_active" || engine.CreatedCount != 1)
+            throw new InvalidOperationException("Repeated connect must not toggle or restart playback.");
+        if (!(await Send(LocalControlCommand.Disconnect)).Ok || (await Send(LocalControlCommand.Status)).Active != false)
+            throw new InvalidOperationException("Control disconnect did not use the normal stop path.");
+        await app.TryAutoConnectAsync();
+        if (app.Session.Snapshot.IsActive)
+            throw new InvalidOperationException("Control disconnect failed to suppress automatic restart.");
+        settings = app.Settings;
+        settings.AutoConnectOnDiscover = false;
+        if ((await Send(LocalControlCommand.Connect)).Result != "auto_connect_disabled" || engine.CreatedCount != 1)
+            throw new InvalidOperationException("Local control must respect the user's auto-connect permission.");
+        checks.Add("Local control status is read-only; connect is non-toggling and respects auto-connect; disconnect suppresses automatic restart");
     }
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);

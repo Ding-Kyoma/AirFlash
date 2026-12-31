@@ -747,7 +747,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         var receiver = eligible.OrderByDescending(r => r.Id == _settings.LastReceiverId).FirstOrDefault();
         if (receiver is not null) await ToggleAsync(receiver, SessionStartIntent.Automatic);
     }
-    private async Task StartAutomaticAsync(Receiver selected)
+    private async Task<bool> StartAutomaticAsync(Receiver selected, bool explicitRetry = false)
     {
         var request = Session.CaptureAutomaticRequest();
         var revision = Volatile.Read(ref _eligibilityRevision);
@@ -755,14 +755,21 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         await _settingsGate.WaitAsync();
         try
         {
-            if (_closing || _resetting || IsStopping || !EngineReady || _autoSuppressed || !StillEligible()) return;
+            if (_closing || _resetting || IsStopping || !EngineReady || (!explicitRetry && _autoSuppressed) || !StillEligible()) return false;
             var id = ReceiverIdentity.Resolve(ReceiverMigrations.GetValueOrDefault(selected.Id, selected.Id), _settings.ReceiverAliases);
             var candidate = AllReceivers.FirstOrDefault(receiver => receiver.Id == id);
-            if (candidate is not { Complete: true, Online: true } || _autoAttempted.Contains(candidate.Id)) return;
+            if (candidate is not { Complete: true, Online: true } || (!explicitRetry && _autoAttempted.Contains(candidate.Id))) return false;
             var options = _settings.ReadOptions(candidate.Id);
-            if (options.Hidden || !(options.AutoConnect ?? _settings.AutoConnectOnDiscover)) return;
+            if (options.Hidden || !(options.AutoConnect ?? _settings.AutoConnectOnDiscover)) return false;
             var endpoint = _settings.CaptureMode == "loopback" ? await _audio.GetDefaultEndpointIdAsync() : _defaultEndpoint;
-            if (!await Session.TryStartAutomaticAsync(request, candidate, _settings.Clone(), StillEligible)) return;
+            if (!await Session.TryStartAutomaticAsync(request, candidate, _settings.Clone(), StillEligible)) return false;
+            if (explicitRetry)
+            {
+                // A later manual Stop invalidates this attempt even if the
+                // automatic start completed before its continuation ran.
+                if (Session.CaptureAutomaticRequest().ExplicitIntent != request.ExplicitIntent) return false;
+                _autoSuppressed = false;
+            }
             _defaultEndpoint = endpoint;
             _autoAttempted.Add(candidate.Id);
             _settings.LastReceiverId = candidate.Id;
@@ -772,6 +779,48 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         }
         finally { _settingsGate.Release(); }
         await FlushVolumeAsync();
+        return true;
+    }
+
+    // Commands are invoked on the UI dispatcher; all playback admission and
+    // cleanup still go through SessionController and the existing settings gate.
+    internal async Task<LocalControlReply> ControlAsync(LocalControlCommand command)
+    {
+        LocalControlReply Reply(bool ok, string result)
+        {
+            var snapshot = Session.Snapshot;
+            var last = snapshot.IsActive ? snapshot.Metrics?.LastAudioQpcNs : null;
+            var now = (ulong)(System.Diagnostics.Stopwatch.GetTimestamp() * (1_000_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
+            ulong? idle = last is > 0 && now >= last.Value ? (now - last.Value) / 1_000_000 : null;
+            return new(ok, result, snapshot.State.ToString().ToLowerInvariant(), snapshot.Receiver?.Id,
+                snapshot.IsActive, IsStopping, last.HasValue ? last.Value != 0 : null, idle);
+        }
+
+        if (command == LocalControlCommand.Status) return Reply(true, "status");
+        if (_closing || _resetting) return Reply(false, "closing");
+        if (command == LocalControlCommand.Disconnect)
+        {
+            await StopAsync();
+            var stopped = !Session.Snapshot.IsActive && !Session.NeedsCleanup;
+            return Reply(stopped, stopped ? "disconnected" : "not_disconnected");
+        }
+        if (command != LocalControlCommand.Connect) return Reply(false, "invalid_command");
+        if (Session.Snapshot.IsActive) return Reply(true, "already_active");
+        if (IsStopping || !EngineReady || !MuteReady || Session.NeedsCleanup || Session.RequiresManualReconnect)
+            return Reply(false, "not_ready");
+        var lastId = _settings.LastReceiverId;
+        if (string.IsNullOrEmpty(lastId)) return Reply(false, "no_last_receiver");
+        var id = ReceiverIdentity.Resolve(ReceiverMigrations.GetValueOrDefault(lastId, lastId), _settings.ReceiverAliases);
+        var receiver = AllReceivers.FirstOrDefault(r => r.Id == id);
+        if (receiver is not { Online: true, Complete: true }) return Reply(false, "receiver_unavailable");
+        var options = _settings.ReadOptions(receiver.Id);
+        if (options.Hidden || !(options.AutoConnect ?? _settings.AutoConnectOnDiscover))
+            return Reply(false, "auto_connect_disabled");
+        // An explicit retry authorizes only this attempt to the last configured
+        // receiver. Ownership checks still prevent interrupting other playback.
+        Session.InvalidateAutomaticRequests();
+        var accepted = await StartAutomaticAsync(receiver, explicitRetry: true);
+        return Reply(accepted, accepted ? "accepted" : "not_admitted");
     }
 
     public DeviceVolumeState ReceiverVolume(string id) => _snapshot.State is PlaybackState.Streaming or PlaybackState.Standby

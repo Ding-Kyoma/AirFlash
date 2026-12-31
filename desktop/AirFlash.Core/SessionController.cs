@@ -8,6 +8,7 @@ public enum SessionStartIntent { Manual, Automatic }
 public sealed record StreamMetrics(double? CaptureToSendP95 = null, double? MaxQueueAge = null, long? Underruns = null, long? DroppedFrames = null, int? InputRate = null,
     long? Rebinds = null, long? SilentProbes = null, long? RebindStorms = null, string? InputFormat = null, bool? BitExact = null, long? Slips = null, double? SlipInterval = null)
 {
+    public ulong? LastAudioQpcNs { get; init; }
     public ulong? PaddedFrames { get; init; }
     public ulong? FullyPaddedPackets { get; init; }
 }
@@ -1358,6 +1359,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                 metrics.Integer("rebinds"), metrics.Integer("silent_probes"), metrics.Integer("rebind_storms"),
                                 metrics.Text("input_format") is { Length: > 0 } format ? format : null, metrics.Boolean("bit_exact"), metrics.Integer("slips"), metrics.Number("slip_interval_s"))
                             {
+                                LastAudioQpcNs = metrics.Unsigned("last_audio_qpc_ns"),
                                 PaddedFrames = metrics.Unsigned("padded_frames"),
                                 FullyPaddedPackets = metrics.Unsigned("fully_padded_packets")
                             };

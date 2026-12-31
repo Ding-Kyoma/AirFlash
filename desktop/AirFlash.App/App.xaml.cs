@@ -31,6 +31,7 @@ public partial class App : Application
         };
     }
     private SingleInstance? _instance;
+    private LocalControl? _localControl;
     private ThemeService? _theme;
     private AppViewModel? _viewModel;
     private ControlPanel? _panel;
@@ -95,6 +96,10 @@ public partial class App : Application
             _instance.Listen(() => Dispatcher.BeginInvoke(() => { if (_settings is not null) _settings.Activate(); else _panel.ShowPanel(); }));
             _viewModel.SettingsChanged += OnSettingsChanged;
             _viewModel.MuteRecoveryRequested += ShowMuteRecovery;
+            var controlViewModel = _viewModel;
+            _localControl = new(SingleInstance.ControlPipeName, (command, cancellation) =>
+                Dispatcher.InvokeAsync(() => controlViewModel.ControlAsync(command),
+                    System.Windows.Threading.DispatcherPriority.Normal, cancellation).Task.Unwrap(), AppPaths.Log);
             _viewModel.Start();
             if (!args.Args.Contains("--startup")) _panel.ShowPanel();
             _ = _viewModel.CheckUpdatesAtStartupAsync();
@@ -181,6 +186,7 @@ public partial class App : Application
             () => new ValueTask(_settings?.ViewModel.ApplicationCompleted ?? Task.CompletedTask),
             ShellShutdown.Sync(() => _muteRecovery?.Close()),
             ShellShutdown.Sync(() => _settings?.Close()),
+            () => _localControl?.DisposeAsync() ?? ValueTask.CompletedTask,
             () => _engine?.DisposeAsync() ?? ValueTask.CompletedTask,
             () => _viewModel?.DisposeAsync() ?? ValueTask.CompletedTask,
             ShellShutdown.Sync(() => _tray?.Dispose()),
