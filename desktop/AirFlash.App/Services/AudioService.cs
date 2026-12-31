@@ -89,7 +89,7 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, ISystemV
         using var enumerator = new MMDeviceEnumerator();
         var endpoints = new List<AudioEndpoint>();
         foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.All, DeviceState.Active))
-            using (device) endpoints.Add(new(device.ID, device.FriendlyName, device.DataFlow == DataFlow.Capture ? AudioEndpointKind.Recording : AudioEndpointKind.Playback));
+            using (device) endpoints.Add(new(device.ID, EndpointNames.Read(device.ID) ?? device.FriendlyName, device.DataFlow == DataFlow.Capture ? AudioEndpointKind.Recording : AudioEndpointKind.Playback));
         return endpoints;
     }
     private static string? DefaultEndpoint()
@@ -172,7 +172,7 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, ISystemV
     public void OnDeviceStateChanged(string deviceId, DeviceState newState) => EndpointsChanged?.Invoke();
     public void OnDeviceAdded(string deviceId) => EndpointsChanged?.Invoke();
     public void OnDeviceRemoved(string deviceId) => EndpointsChanged?.Invoke();
-    public void OnPropertyValueChanged(string deviceId, PropertyKey key) => EndpointsChanged?.Invoke();
+    public void OnPropertyValueChanged(string deviceId, PropertyKey key) { if (EndpointNames.IsNameProperty(key)) EndpointsChanged?.Invoke(); }
     public async ValueTask DisposeAsync()
     {
         Task cleanup;
