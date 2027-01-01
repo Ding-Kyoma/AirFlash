@@ -35,6 +35,32 @@ public sealed class SessionHealthTests
     }
 
     [Fact]
+    public void Repair_log_separates_control_requests_packets_and_backups()
+    {
+        var member = Metrics("""
+            {"members":[{"media":{"receiver_latency_ms":300,"retransmit_requests":2,
+            "retransmit_requested_packets":8,"retransmits_sent":5,"retransmit_coalesced":1,
+            "retransmit_expired":2,"retransmit_missing":0,"retransmit_queue_drops":0,
+            "retransmit_send_errors":0,"retransmit_backups":3,"retransmit_backup_errors":0,
+            "retransmit_min_slack_us":4321}}]}
+            """).Members.Single();
+        Assert.Equal("plan_ms=300.0; requests=2; requested_packets=8; sent=5; expired=2; missing=0; dropped=0; errors=0; coalesced=1; backups=3; backup_errors=0; min_slack_us=4321",
+            SessionHealth.RepairSummary(member));
+    }
+
+    [Fact]
+    public void Repair_log_works_with_the_existing_engine_and_omits_unavailable_extensions()
+    {
+        var member = Metrics("""
+            {"members":[{"media":{"receiver_latency_ms":300,"retransmit_requests":2,
+            "retransmit_requested_packets":8,"retransmits_sent":5,"retransmit_expired":2,
+            "retransmit_missing":0,"retransmit_queue_drops":0}}]}
+            """).Members.Single();
+        Assert.Equal("plan_ms=300.0; requests=2; requested_packets=8; sent=5; expired=2; missing=0; dropped=0; errors=—",
+            SessionHealth.RepairSummary(member));
+    }
+
+    [Fact]
     public void Missing_values_keep_the_field_and_do_not_print_a_null()
     {
         var metrics = Metrics("""{"session_uptime_ms":60000,"members":[]}""");
