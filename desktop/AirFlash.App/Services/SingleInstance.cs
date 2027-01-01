@@ -9,6 +9,8 @@ public sealed class SingleInstance : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private Task? _server;
     public bool IsOwner { get; }
+    internal static string ControlPipeName => "AirFlash.Wpf." +
+        (WindowsIdentity.GetCurrent().User?.Value ?? Environment.UserName) + ".control.v1";
     public SingleInstance(string? isolatedSuffix = null)
     {
         var suffix = WindowsIdentity.GetCurrent().User?.Value ?? Environment.UserName;

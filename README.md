@@ -239,6 +239,43 @@ are intentionally limited to the repository's low-volume, five-second procedure.
 See [Discovery stability](docs/DISCOVERY-STABILITY.md) for the isolated playback
 retention regression check and repair validation notes.
 
+## Local automation
+
+The running desktop app accepts three local, same-Windows-user commands. The
+control endpoint does not use TCP, launch new playback processes independently,
+change receiver settings or expose pairing credentials. It is separate from the
+single-instance window activation endpoint.
+
+```powershell
+$report = Join-Path $env:TEMP "airflash-control.json"
+$p = Start-Process -FilePath ".\AirFlash.exe" -ArgumentList @("--control", "status", "--output", ('"' + $report + '"')) -Wait -PassThru
+Get-Content -LiteralPath $report
+$p.ExitCode
+```
+
+Replace `status` with `connect` or `disconnect`. The app must already be
+running. Start it with the existing `--startup` flag if needed.
+
+- `status`: read-only. Reports `state`, `receiver_id`, `active`, `stopping`,
+  `audio_observed` and `audio_idle_ms` (monotonic elapsed time since the most
+  recent detected audio, or null if unavailable). When a capture metric reports
+  no audio yet, `audio_observed` is false; before metrics arrive it is null.
+- `connect`: request the last receiver, if it is visible, online, complete and
+  configured for auto-connect. It uses normal **automatic** admission (won't
+  take over another device's playback or bypass local audio recovery). If any
+  session is already active it does nothing. An `accepted` result means the
+  connection request was admitted, not necessarily that playback is streaming.
+  Inspect `status` for the outcome. A receiver requiring manual reconnect
+  still requires the normal UI.
+- `disconnect`: use normal playback cleanup and suppress immediate auto-connect;
+  the app stays resident. A later explicit `connect` can request a new session.
+
+Use a fresh report path or check the process exit code before reading an existing
+file. Exit code 0 indicates success, 1 a rejected/unavailable operation, and 2
+invalid CLI syntax or an output-file error. If a request times out its outcome
+may be unknown; inspect status before retrying. No display-power-specific
+policy is implemented by these commands.
+
 ## Contributing
 
 Keep protocol behavior, pairing boundaries, and measurement limits explicit in

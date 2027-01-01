@@ -65,6 +65,14 @@ jobs:
           $audit = Get-Content artifacts/compatibility/bundle-audit.json -Raw | ConvertFrom-Json
           $audit | Add-Member -NotePropertyName published_exe_sha256 -NotePropertyValue (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() -Force
           $audit | ConvertTo-Json -Depth 20 | Set-Content artifacts/compatibility/bundle-audit.json -Encoding utf8
+      - name: Local playback control regression
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path artifacts/compatibility-publish/AirFlash.exe).Path
+          $report = [IO.Path]::GetFullPath("artifacts/compatibility/local-control.json")
+          $process = Start-Process -FilePath $exe -ArgumentList @('--ui-smoke', '--ui-automatic-admission-smoke', '--output', ('"' + $report + '"')) -PassThru -WindowStyle Hidden
+          if (-not $process.WaitForExit(120000)) { $process.Kill(); throw "Local control regression timed out" }
+          if ($process.ExitCode -ne 0 -or -not (Get-Content $report -Raw | ConvertFrom-Json).ok) { Get-Content $report; throw "Local control regression failed" }
       - name: Preserve compatibility audit
         if: always()
         uses: actions/upload-artifact@v4
