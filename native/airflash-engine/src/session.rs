@@ -2047,6 +2047,14 @@ fn run_stream(
     );
     let (clock, mut ptp) = clocks;
     let peers: Vec<_> = options.peers.iter().map(|p| p.host).collect();
+    // This is a live media transport attempt, not discovery, pairing or an
+    // offline qualification. Standby and every return/error drop this lease.
+    #[cfg(windows)]
+    let _wlan_streaming = if options.duration_ms == 0 && !options.handshake_only {
+        crate::wlan_streaming::MediaStreamingLease::acquire(&peers)
+    } else {
+        None
+    };
     let ntp = NtpServer::start(peers.clone(), clock.clone())?;
     let initial_rtp = rand::random::<u32>();
     let mut members = Vec::new();

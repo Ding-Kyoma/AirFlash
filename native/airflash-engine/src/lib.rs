@@ -9,6 +9,8 @@ pub mod metadata;
 pub mod preemption;
 pub mod profile;
 pub mod qos;
+#[cfg(windows)]
+mod wlan_streaming;
 pub mod receiver_capabilities;
 pub mod rtp;
 pub mod rtsp;
