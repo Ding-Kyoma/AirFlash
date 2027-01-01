@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     net::{SocketAddr, UdpSocket},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -25,7 +25,76 @@ const POLL: Duration = Duration::from_millis(20);
 const RETRANSMIT_BUDGET: Duration = Duration::from_millis(1);
 const MAX_REQUESTS: usize = 16;
 const MAX_RESENDS: usize = 32;
-const MAX_PENDING: usize = 512;
+const MAX_PENDING: usize = rtp::MAX_HISTORY;
+const BACKUP_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_BACKUPS: usize = 6;
+const BACKUP_GUARD: Duration = Duration::from_millis(40);
+const BACKUP_DELAY: Duration = Duration::from_millis(10);
+const MEDIA_GUARD: Duration = Duration::from_micros(500);
+
+// Original send order survives sequence wrap and playout anchor adjustments.
+type Repair = (Instant, u16, SocketAddr);
+
+#[derive(Default)]
+struct Repairs {
+    pending: BTreeSet<Repair>,
+    backups: VecDeque<(Instant, Repair)>,
+    recent: VecDeque<(Instant, Repair)>,
+}
+
+impl Repairs {
+    fn request(
+        &mut self,
+        packets: &Packetizer,
+        metrics: &mut MediaMetrics,
+        start: u16,
+        count: u16,
+        addr: SocketAddr,
+        now: Instant,
+    ) {
+        metrics.retransmit_requests += 1;
+        metrics.retransmit_requested_packets += u64::from(count);
+        let count = usize::from(count);
+        let mut missing = count.min(MAX_PENDING);
+        metrics.retransmit_queue_drops += (count - missing) as u64;
+        for (seq, sent, expires) in packets.requested_packets(start, missing as u16) {
+            missing -= 1;
+            if now >= expires {
+                metrics.retransmit_expired += 1;
+                continue;
+            }
+            let key = (sent, seq, addr);
+            // A receiver retry takes priority over the scheduled second copy.
+            self.backups.retain(|&(_, pending)| pending != key);
+            if self.pending.len() == MAX_PENDING && !self.pending.contains(&key) {
+                metrics.retransmit_queue_drops += 1;
+            } else if !self.pending.insert(key) {
+                metrics.retransmit_coalesced += 1;
+            }
+        }
+        metrics.retransmit_missing += missing as u64;
+    }
+
+    fn schedule_backup(&mut self, key: Repair, now: Instant, expires: Instant) {
+        self.recent
+            .retain(|&(at, _)| now.saturating_duration_since(at) < BACKUP_INTERVAL);
+        if self.recent.len() >= MAX_BACKUPS
+            || self.backups.len() >= MAX_BACKUPS
+            || self.recent.iter().any(|&(_, prior)| prior == key)
+        {
+            return;
+        }
+        let room = expires.saturating_duration_since(now + BACKUP_GUARD);
+        let delay = BACKUP_DELAY.min(room / 2);
+        if delay < Duration::from_millis(2) {
+            return;
+        }
+        let due = now + delay;
+        let index = self.backups.partition_point(|&(at, _)| at <= due);
+        self.backups.insert(index, (due, key));
+        self.recent.push_back((now, key));
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Fault {
@@ -671,6 +740,10 @@ pub struct MediaMetrics {
     pub retransmit_requests: u64,
     pub retransmit_requested_packets: u64,
     pub retransmits_sent: u64,
+    pub retransmit_coalesced: u64,
+    pub retransmit_backups: u64,
+    pub retransmit_backup_errors: u64,
+    pub retransmit_min_slack_us: Option<u64>,
     pub retransmit_missing: u64,
     pub retransmit_expired: u64,
     pub retransmit_send_errors: u64,
@@ -709,7 +782,7 @@ pub struct MediaTransport {
     audio: UdpSocket,
     control: UdpSocket,
     remote: SocketAddr,
-    pending: VecDeque<(u16, SocketAddr)>,
+    repairs: Repairs,
     latency: Duration,
     estimated: bool,
     last_success: Instant,
@@ -731,7 +804,7 @@ impl MediaTransport {
             audio,
             control,
             remote,
-            pending: VecDeque::new(),
+            repairs: Repairs::default(),
             latency: Duration::from_millis(150),
             estimated: true,
             last_success: Instant::now(),
@@ -783,13 +856,13 @@ impl MediaTransport {
         self.last_success = now;
     }
     pub fn retransmit_pending(&self) -> usize {
-        self.pending.len()
+        self.repairs.pending.len()
     }
     pub fn metrics(&self) -> Value {
         let mut v = serde_json::to_value(&self.metrics).unwrap();
         v["receiver_latency_ms"] = json!(self.latency.as_secs_f64() * 1000.0);
         v["receiver_latency_estimated"] = json!(self.estimated);
-        v["retransmit_pending"] = json!(self.pending.len());
+        v["retransmit_pending"] = json!(self.retransmit_pending());
         v["buffered_pending"] = json!(self.buffered.as_ref().map_or(0, |s| s.queued()));
         v
     }
@@ -888,13 +961,26 @@ impl MediaTransport {
         Ok(())
     }
     pub fn service_retransmits(&mut self) {
+        self.service_retransmits_until(Instant::now() + RETRANSMIT_BUDGET);
+    }
+
+    /// Share one time budget across the group while waiting for fresh audio.
+    pub(crate) fn service_in_gap(&mut self, cutoff: Instant) {
+        if Instant::now() + MEDIA_GUARD < cutoff {
+            self.service_retransmits_until(cutoff - MEDIA_GUARD);
+        }
+    }
+
+    fn service_retransmits_until(&mut self, until: Instant) {
         if self.buffered.is_some() {
             return;
         }
-        let until = Instant::now() + RETRANSMIT_BUDGET;
+        // Reserve time for writes even when the control socket stays readable.
+        let start = Instant::now();
+        let read_until = start + until.saturating_duration_since(start) / 2;
         let mut buffer = [0u8; 128];
         for _ in 0..MAX_REQUESTS {
-            if Instant::now() >= until {
+            if Instant::now() >= read_until {
                 break;
             }
             let (n, addr) = match self.control.recv_from(&mut buffer) {
@@ -919,29 +1005,61 @@ impl MediaTransport {
                 self.metrics.invalid_requests += 1;
                 continue;
             };
-            self.metrics.retransmit_requests += 1;
-            self.metrics.retransmit_requested_packets += u64::from(count);
-            let accepted = usize::from(count).min(MAX_PENDING - self.pending.len());
-            self.metrics.retransmit_queue_drops +=
-                usize::from(count).saturating_sub(accepted) as u64;
-            for i in 0..accepted {
-                self.pending.push_back((start.wrapping_add(i as u16), addr));
-            }
+            self.repairs.request(
+                &self.packetizer,
+                &mut self.metrics,
+                start,
+                count,
+                addr,
+                Instant::now(),
+            );
         }
+        let mut extras = 0;
         for _ in 0..MAX_RESENDS {
             let now = Instant::now();
             if now >= until {
                 break;
             }
-            let Some((seq, addr)) = self.pending.pop_front() else {
+            let (key, backup) = if let Some(key) = self.repairs.pending.pop_first() {
+                (key, false)
+            } else if extras < 2
+                && self
+                    .repairs
+                    .backups
+                    .front()
+                    .is_some_and(|&(due, _)| due <= now)
+            {
+                extras += 1;
+                (self.repairs.backups.pop_front().unwrap().1, true)
+            } else {
                 break;
             };
-            match self.packetizer.retransmit_packet(seq, now) {
+            let (sent, seq, addr) = key;
+            // A lead change or a stall can invalidate either queue. Consult
+            // the current cache again and never regenerate encrypted audio.
+            let (reply, expires) = self.packetizer.repair(seq, Some(sent), now);
+            if backup && now + BACKUP_GUARD >= expires {
+                continue;
+            }
+            match reply {
                 Retransmit::Packet(packet) => {
-                    if self.control.send_to(&packet, addr).is_ok() {
+                    let ok = self.control.send_to(&packet, addr).is_ok();
+                    if backup {
+                        if ok {
+                            self.metrics.retransmit_backups += 1;
+                        } else {
+                            self.metrics.retransmit_backup_errors += 1;
+                        }
+                    } else if ok {
                         self.metrics.retransmits_sent += 1;
+                        let sent_at = Instant::now();
+                        let slack = expires.saturating_duration_since(sent_at).as_micros() as u64;
+                        let min = &mut self.metrics.retransmit_min_slack_us;
+                        *min = Some(min.unwrap_or(slack).min(slack));
+                        self.repairs.schedule_backup(key, sent_at, expires);
                     } else {
                         self.metrics.retransmit_send_errors += 1;
+                        self.repairs.schedule_backup(key, now, expires);
                     }
                 }
                 Retransmit::Missing => self.metrics.retransmit_missing += 1,
@@ -1581,5 +1699,107 @@ mod schedule_tests {
             s.relax(start + Duration::from_secs(second), Duration::ZERO);
         }
         assert_eq!(s.shift, Duration::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+    use crate::rtp::PCM_BYTES;
+
+    #[test]
+    fn stale_ranges_and_duplicates_leave_room_for_live_packets_across_wrap() {
+        let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let now = Instant::now();
+        let mut p = Packetizer::new([2; 32], 65533, 0, 1);
+        let mut q = Repairs::default();
+        let mut m = MediaMetrics::default();
+        for i in 0..5 {
+            let sent = now - Duration::from_millis(312 - 8 * i);
+            p.packet_at(
+                &[0; PCM_BYTES],
+                false,
+                sent,
+                sent + Duration::from_millis(300),
+            )
+            .unwrap();
+        }
+        q.request(&p, &mut m, 0, 2, addr, now);
+        q.request(&p, &mut m, 65400, 138, addr, now);
+        assert_eq!(m.retransmit_missing, 133);
+        assert_eq!(m.retransmit_expired, 2);
+        assert_eq!(m.retransmit_coalesced, 2);
+        assert_eq!(
+            q.pending.iter().map(|k| k.1).collect::<Vec<_>>(),
+            [65535, 0, 1]
+        );
+        q.request(&p, &mut m, 0, 1, "127.0.0.1:1235".parse().unwrap(), now);
+        assert_eq!(q.pending.len(), 4);
+    }
+
+    #[test]
+    fn gap_service_honors_media_deadline_and_rechecks_retimed_backup() {
+        let local = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = local();
+        let control = local();
+        let target = control.local_addr().unwrap();
+        let mut media = MediaTransport::new(
+            Packetizer::new([0; 32], 8, 0, 1),
+            local(),
+            control,
+            peer.local_addr().unwrap(),
+        )
+        .unwrap();
+        media.configure_latency(Duration::from_secs(1), false);
+        let original = media.packetizer.packet(&[0; PCM_BYTES], false).unwrap();
+        peer.send_to(&[0x80, 0xd5, 0, 1, 0, 8, 0, 1], target)
+            .unwrap();
+        media.service_in_gap(Instant::now() + MEDIA_GUARD);
+        assert_eq!(media.metrics.retransmit_requests, 0);
+        let end = Instant::now() + Duration::from_secs(1);
+        while media.metrics.retransmits_sent == 0 {
+            assert!(Instant::now() < end);
+            media.service_in_gap(Instant::now() + RETRANSMIT_BUDGET);
+        }
+        let mut buf = [0; 2048];
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let n = peer.recv(&mut buf).unwrap();
+        assert_eq!(&buf[4..n], original);
+        assert_eq!(media.repairs.backups.len(), 1);
+        media.repairs.backups.front_mut().unwrap().0 = Instant::now();
+        media.packetizer.shift_playout(-1_000_000, Duration::ZERO);
+        media.service_retransmits();
+        assert!(media.repairs.backups.is_empty());
+        assert_eq!(media.metrics.retransmit_backups, 0);
+        assert_eq!(media.metrics.retransmit_expired, 0);
+        assert_eq!(media.packetizer.seq, 9);
+    }
+
+    #[test]
+    fn backup_guard_rate_limit_and_retry_precedence() {
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let now = Instant::now();
+        let mut q = Repairs::default();
+        let key = (now, 0, addr);
+        q.schedule_backup(key, now, now + BACKUP_GUARD);
+        assert!(q.backups.is_empty());
+        let expires = now + Duration::from_millis(300);
+        for seq in 0..12 {
+            q.schedule_backup((now, seq, addr), now, expires);
+        }
+        assert_eq!(q.backups.len(), MAX_BACKUPS);
+        let mut p = Packetizer::new([2; 32], 0, 0, 1);
+        p.packet_at(&[0; PCM_BYTES], false, now, expires).unwrap();
+        q.request(&p, &mut MediaMetrics::default(), 0, 1, addr, now);
+        assert_eq!(q.pending.pop_first(), Some(key));
+        assert!(!q.backups.iter().any(|&(_, k)| k == key));
+        q.schedule_backup(key, now, expires);
+        assert_eq!(q.backups.len(), MAX_BACKUPS - 1);
+        q.backups.clear();
+        q.schedule_backup((now, 7, addr), now + BACKUP_INTERVAL, expires);
+        assert_eq!(
+            q.backups[0].0,
+            now + BACKUP_INTERVAL + Duration::from_millis(5)
+        );
     }
 }

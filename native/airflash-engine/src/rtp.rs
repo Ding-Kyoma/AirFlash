@@ -142,22 +142,48 @@ impl Packetizer {
         self.timestamp = self.timestamp.wrapping_add(FRAMES as u32);
         Ok(out)
     }
+    /// Intersect a wrapping NACK range with the bounded history. A skipped
+    /// RTP slot has no cached packet, even if the next sequence is present.
+    pub(crate) fn requested_packets(
+        &self,
+        start: u16,
+        count: u16,
+    ) -> impl Iterator<Item = (u16, Instant, Instant)> + '_ {
+        self.history
+            .iter()
+            .rev()
+            .filter(move |p| p.seq.wrapping_sub(start) < count)
+            .take(usize::from(count))
+            .map(|p| (p.seq, p.sent_at, p.deadline.min(p.sent_at + self.retention)))
+    }
+
     pub fn retransmit_packet(&self, seq: u16, now: Instant) -> Retransmit {
-        match self.history.iter().rev().find(|p| p.seq == seq) {
-            Some(p)
-                if now >= p.deadline
-                    || now.saturating_duration_since(p.sent_at) >= self.retention =>
-            {
-                Retransmit::Expired
-            }
-            Some(p) => {
-                let mut reply = vec![0x80, 0xd6];
-                reply.extend(seq.to_be_bytes());
-                reply.extend(&p.bytes);
-                Retransmit::Packet(reply)
-            }
-            None => Retransmit::Missing,
+        self.repair(seq, None, now).0
+    }
+
+    pub(crate) fn repair(
+        &self,
+        seq: u16,
+        sent: Option<Instant>,
+        now: Instant,
+    ) -> (Retransmit, Instant) {
+        let Some(p) = self
+            .history
+            .iter()
+            .rev()
+            .find(|p| p.seq == seq && sent.is_none_or(|at| at == p.sent_at))
+        else {
+            return (Retransmit::Missing, now);
+        };
+        let expires = p.deadline.min(p.sent_at + self.retention);
+        if now >= expires {
+            return (Retransmit::Expired, expires);
         }
+        let mut reply = Vec::with_capacity(4 + p.bytes.len());
+        reply.extend([0x80, 0xd6]);
+        reply.extend(seq.to_be_bytes());
+        reply.extend(&p.bytes);
+        (Retransmit::Packet(reply), expires)
     }
     pub fn retransmit_request(req: &[u8]) -> Option<(u16, u16)> {
         if req.len() != 8 || req[0] & 0xc0 != 0x80 || req[1] & 0x7f != 0x55 {
